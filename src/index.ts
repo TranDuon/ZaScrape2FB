@@ -9,8 +9,10 @@ import { startHealthServer, stopHealthServer } from "./health/healthServer.js";
 import { startComposerWorker } from "./jobs/composerWorker.js";
 import { startExtractionWorker } from "./jobs/extractionWorker.js";
 import { requeueStaleJobs } from "./jobs/jobQueue.js";
+import { startLlmUsageTracking } from "./llm/llmUsage.js";
 import { startMaintenanceScheduler, stopMaintenanceScheduler } from "./maintenance/cronJobs.js";
-import { notifyStartup, notifyZaloIssue } from "./notifier/notifyEvents.js";
+import { startDailyReport, stopDailyReport } from "./notifier/dailyReport.js";
+import { notifyZaloIssue } from "./notifier/notifyEvents.js";
 import { sendNotification, startTelegramBot, stopTelegramBot } from "./notifier/telegramBot.js";
 import { registerReviewCommands } from "./review/reviewFlow.js";
 import { startScheduler, stopScheduler } from "./scheduler/cronRunner.js";
@@ -55,6 +57,10 @@ async function main(): Promise<void> {
     startTelegramBot();
     onShutdown("telegram", stopTelegramBot);
 
+    // Trước khi worker chạy: mọi lượt gọi LLM đều phải được cộng vào daily_metrics, và một bên hết
+    // hạn mức phải được báo qua Telegram (kèm token đã tiêu + việc làm được).
+    startLlmUsageTracking();
+
     // Job kẹt ở "processing" là dấu vết của lần chạy trước bị tắt đột ngột.
     const sweep = await requeueStaleJobs(STALE_JOB_MS);
     if (sweep.requeued > 0 || sweep.abandonedPosts > 0) {
@@ -95,6 +101,10 @@ async function main(): Promise<void> {
     startMaintenanceScheduler(sendNotification);
     onShutdown("maintenance-scheduler", stopMaintenanceScheduler);
 
+    // Báo cáo tổng hợp MỘT lần mỗi ngày thay cho các thông báo từng sự kiện.
+    startDailyReport(sendNotification);
+    onShutdown("daily-report", stopDailyReport);
+
     await reconnect.start();
 
     // In ra trần thu THỰC TẾ của từng nhóm, không chỉ con số mặc định: trần theo nhóm nằm trong
@@ -122,8 +132,9 @@ async function main(): Promise<void> {
         "Báo tin nhắn khách": `Zalo 1-1: ${env.ZALO_DM_ALERT_ENABLED ? "bật" : "tắt"}, Messenger: ${env.FB_INBOX_CHECK_CRON.trim() || "tắt"}`,
     };
 
+    // Không báo Telegram mỗi lần khởi động (từ 2026-12-01): agent khởi động lại nhiều lần mỗi ngày
+    // (máy ngủ, mất mạng) và tin "đã khởi động" chỉ làm loãng kênh. Agent sập thì dashboard báo.
     logger.info(summary, "Agent đang chạy");
-    await notifyStartup(summary);
 }
 
 main().catch((error) => {

@@ -5,6 +5,7 @@ import {
     estimateLastActivity,
     parseInboxRow,
     parseRelativeAge,
+    shouldAlertThread,
     type InboxRow,
 } from "../../src/facebook/inboxParser.js";
 
@@ -106,5 +107,25 @@ describe("detectActivity", () => {
     it("chỉ ước lượng mốc từ nhãn tính bằng phút", () => {
         expect(estimateLastActivity(row(MIN_MIN), NOW)).toBeNull();
         expect(estimateLastActivity(row("A\nx\n·\n5 phút"), NOW)?.getTime()).toBe(NOW.getTime() - 5 * 60_000);
+    });
+});
+
+describe("shouldAlertThread — mỗi hội thoại chỉ báo một lần", () => {
+    it("hội thoại mới chưa từng báo: báo", () => {
+        expect(shouldAlertThread(row(MIN_MIN), null, NOW)).toBe(true);
+    });
+
+    it("đã báo rồi thì khách nhắn tiếp cũng KHÔNG báo lại", () => {
+        const known = { preview: "Phòng còn không ạ", last_activity_at: null, last_notified_at: new Date("2026-10-03T00:00:00Z") };
+        expect(shouldAlertThread(row("Hà\nCho em xem phòng chiều nay\n·\n1 phút"), known, NOW)).toBe(false);
+    });
+
+    it("đã thấy nhưng chưa từng báo (tin cuối là của mình), nay khách nhắn: báo", () => {
+        const known = { preview: "Bạn: còn bạn ơi", last_activity_at: null, last_notified_at: null };
+        expect(shouldAlertThread(row("Hà\nPhòng còn không ạ\n·\n1 phút"), known, NOW)).toBe(true);
+    });
+
+    it("tin cuối là của mình: không báo", () => {
+        expect(shouldAlertThread(row("Hà\nBạn: còn bạn ơi\n·\n1 phút"), null, NOW)).toBe(false);
     });
 });

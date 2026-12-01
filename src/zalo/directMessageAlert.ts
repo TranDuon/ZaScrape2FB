@@ -1,5 +1,7 @@
 import type { API, Message } from "zca-js";
 import { env } from "../config/env.js";
+import { zaloDmContacts } from "../db/collections.js";
+import { incrementDailyMetric } from "../db/indexes.js";
 import { childLogger } from "../utils/logger.js";
 import { formatBusinessTime } from "../utils/time.js";
 import { parseIncomingMessage } from "./messageParser.js";
@@ -39,37 +41,26 @@ export function describeMessage(message: Message): string {
     return "[Tin nhắn đính kèm]";
 }
 
-export interface CooldownDecision {
-    notify: boolean;
-    /** Số tin đã bị gộp (không báo) kể từ lần báo trước — báo kèm để người dùng biết khách nhắn dồn. */
-    suppressed: number;
-}
-
 /**
- * Chặn báo dồn: mỗi người chỉ một thông báo trong một khoảng nguội.
- *
- * Khách hay nhắn thành nhiều dòng ngắn liên tiếp ("chào bạn" / "phòng còn không" / "giá bao nhiêu").
- * Báo từng dòng thì Telegram ngập và người dùng quen tay bỏ qua — đúng thứ tính năng này sinh ra để
- * chống. Tin ĐẦU TIÊN luôn được báo ngay, vì báo sớm mới là mục tiêu.
+ * Nhớ những cuộc trò chuyện ĐÃ báo. `claim` trả true đúng MỘT lần cho mỗi cuộc — lần đầu khách nhắn
+ * — và false mãi về sau, kể cả sau khi khởi động lại agent.
  */
-export class SenderCooldown {
-    private readonly state = new Map<string, { lastNotifiedAt: number; suppressed: number }>();
-
-    constructor(private readonly cooldownMs: number) {}
-
-    check(senderKey: string, now: number): CooldownDecision {
-        const entry = this.state.get(senderKey);
-
-        if (entry && now - entry.lastNotifiedAt < this.cooldownMs) {
-            entry.suppressed += 1;
-            return { notify: false, suppressed: entry.suppressed };
-        }
-
-        const suppressed = entry?.suppressed ?? 0;
-        this.state.set(senderKey, { lastNotifiedAt: now, suppressed: 0 });
-        return { notify: true, suppressed };
-    }
+export interface FirstContactStore {
+    claim(threadId: string, name: string, at: Date): Promise<boolean>;
 }
+
+/** Lưu trong MongoDB: insert `_id = threadId`, trùng khoá (11000) nghĩa là đã báo rồi. */
+export const mongoFirstContactStore: FirstContactStore = {
+    async claim(threadId, name, at) {
+        try {
+            await zaloDmContacts().insertOne({ _id: threadId, name, first_message_at: at, notified_at: new Date() });
+            return true;
+        } catch (error) {
+            if ((error as { code?: number }).code === 11000) return false;
+            throw error;
+        }
+    },
+};
 
 /**
  * Báo tin nhắn riêng (1-1) gửi tới tài khoản Zalo của agent lên Telegram.
@@ -85,9 +76,12 @@ export class DirectMessageAlert {
     private friendIds: Set<string> | null = null;
     private friendsLoadedAt = 0;
     private friendsLoading: Promise<void> | null = null;
-    private readonly cooldown = new SenderCooldown(env.ZALO_DM_ALERT_COOLDOWN_MINUTES * 60_000);
 
-    constructor(private readonly notify: NotifyFn) {}
+    constructor(
+        private readonly notify: NotifyFn,
+        private readonly contacts: FirstContactStore = mongoFirstContactStore,
+        private readonly onNewContact: () => Promise<void> = () => incrementDailyMetric("customer_dm_zalo"),
+    ) {}
 
     /** Gọi mỗi lần (tái) kết nối — API cũ không dùng được sau khi listener khởi động lại. */
     setApi(api: API): void {
@@ -100,18 +94,22 @@ export class DirectMessageAlert {
         if (!env.ZALO_DM_ALERT_ENABLED) return;
 
         const senderId = message.data.uidFrom;
-        const decision = this.cooldown.check(message.threadId, Date.now());
-        if (!decision.notify) {
-            log.debug({ sender_id: senderId }, "Tin riêng trong khoảng nguội — gộp, không báo lại");
+        const name = message.data.dName || senderId;
+        const sentAtDate = new Date(parseInt(message.data.ts, 10));
+
+        // Mỗi cuộc trò chuyện chỉ báo MỘT lần (từ 2026-12-01). Khách nhắn tiếp, nhắn lại hôm sau,
+        // agent khởi động lại — đều không báo nữa: lần báo đầu đã đủ để người dùng mở Zalo ra.
+        if (!(await this.contacts.claim(message.threadId, name, sentAtDate))) {
+            log.debug({ sender_id: senderId }, "Cuộc trò chuyện Zalo này đã báo rồi — không báo lại");
             return;
         }
+        await this.onNewContact().catch((error: unknown) => log.warn({ err: error }, "Không cộng được customer_dm_zalo"));
 
         if (Date.now() - this.friendsLoadedAt > FRIENDS_REFRESH_MS) await this.refreshFriends();
 
-        const name = message.data.dName || senderId;
         const relation =
             this.friendIds === null ? "chưa rõ bạn bè hay người lạ" : this.friendIds.has(senderId) ? "bạn bè" : "NGƯỜI LẠ";
-        const sentAt = formatBusinessTime(new Date(parseInt(message.data.ts, 10)));
+        const sentAt = formatBusinessTime(sentAtDate);
         const preview = describeMessage(message);
 
         log.info({ sender_id: senderId, sender: name, relation }, "Có tin nhắn riêng trên Zalo — báo Telegram");
@@ -121,7 +119,7 @@ export class DirectMessageAlert {
             `Người gửi: ${name}`,
             `Lúc: ${sentAt}`,
             `Nội dung: ${preview}`,
-            decision.suppressed > 0 ? `(+${decision.suppressed} tin trước đó trong lúc chờ, chưa báo)` : "",
+            "(Chỉ báo một lần cho mỗi người — tin nhắn tiếp theo của người này sẽ không báo nữa.)",
             relation === "NGƯỜI LẠ" ? "Mở Zalo → mục \"Tin nhắn từ người lạ\" để trả lời." : "Mở Zalo để trả lời.",
         ];
 

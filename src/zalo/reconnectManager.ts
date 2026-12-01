@@ -147,11 +147,12 @@ export class ReconnectManager {
         const gapMs = Date.now() - lastMessageAt.getTime();
         if (gapMs < MESSAGE_GAP_THRESHOLD_MS) return;
 
+        // Chỉ ghi log, không báo Telegram (từ 2026-12-01): xảy ra sau mỗi lần máy ngủ dậy và không
+        // có việc gì cụ thể để làm — Zalo dừng hẳn thì handleClosed vẫn báo.
         const minutes = Math.round(gapMs / 60_000);
-        await this.notify(
-            `Zalo đã kết nối lại sau khoảng lặng ${minutes} phút ` +
-                `(từ ${formatBusinessTime(lastMessageAt)} đến ${formatBusinessTime(new Date())}). ` +
-                `Có thể có tin nhắn bị bỏ lỡ — nên mở Zalo kiểm tra lại khoảng thời gian này.`,
+        log.warn(
+            { gap_minutes: minutes, from: formatBusinessTime(lastMessageAt), to: formatBusinessTime(new Date()) },
+            "Zalo kết nối lại sau khoảng lặng — có thể đã lỡ tin nhắn trong khoảng này",
         );
     }
 

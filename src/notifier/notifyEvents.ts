@@ -1,7 +1,12 @@
 import type { ObjectId } from "mongodb";
 import type { ListingDoc } from "../models/listing.model.js";
-import { formatBusinessTime } from "../utils/time.js";
 import { sendNotification } from "./telegramBot.js";
+
+/*
+ * Thông báo TỪNG SỰ KIỆN chỉ còn cho việc cần người làm ngay (tin cần duyệt, Zalo dừng). Số tin
+ * trích xuất, số bài đăng, token đã tiêu: gộp vào báo cáo cuối ngày (dailyReport.ts) — từ
+ * 2026-12-01, vì báo từng phòng/từng bài làm kênh Telegram ngập và người dùng bỏ qua cả tin quan trọng.
+ */
 
 /** Ngắn gọn hoá tiền tệ cho tin nhắn: 6500000 -> "6.5 triệu". */
 function formatPrice(value: number | null): string {
@@ -50,21 +55,6 @@ export function listingLabel(listing: ListingDoc): string {
 }
 
 /**
- * Đã bóc tách xong một phòng từ Zalo.
- *
- * CHỈ gọi cho tin thật sự đi tiếp (`ready`). Tin `ignored` chiếm phần lớn lưu lượng nhóm Zalo
- * (trò chuyện, banner hoa hồng, tin tuyển CTV) — báo hết thì kênh Telegram thành spam và người
- * dùng bắt đầu bỏ qua cả những thông báo quan trọng. Tin `needs_review` đã có thông báo riêng
- * kèm nút bấm nên cũng không báo trùng ở đây.
- */
-export async function notifyExtracted(listing: ListingDoc, groupCount: number | null = null): Promise<void> {
-    const images = listing.images.filter((image) => image.storage === "local").length;
-    const target = groupCount === null ? "" : ` → sẽ đăng lên ${groupCount} nhóm`;
-
-    await sendNotification(`📥 Đã trích xuất từ Zalo: ${listingLabel(listing)} (${images} ảnh)${target}`);
-}
-
-/**
  * Tin đăng cần người duyệt.
  *
  * Kèm nút bấm thay vì bắt gõ lệnh: duyệt tin trên điện thoại mà phải gõ
@@ -102,50 +92,6 @@ export async function notifyNeedsReview(listing: ListingDoc, reason: string): Pr
     });
 }
 
-/**
- * Đã đăng xong một bài.
- *
- * Có `label` vì một phòng được đăng lên nhiều nhóm và nhiều phòng chạy xen kẽ nhau trong ngày:
- * thông báo chỉ có tên nhóm thì không thể biết bài vừa lên là phòng nào.
- */
-export async function notifyPosted(label: string, groupName: string, imageCount: number): Promise<void> {
-    await sendNotification(`✅ Đã đăng ${label}\n   lên nhóm "${groupName}" (${imageCount} ảnh)`);
-}
-
-export async function notifyPostFailed(groupName: string, error: string): Promise<void> {
-    await sendNotification(`⚠️ Không đăng được lên "${groupName}"\n\n${error}`);
-}
-
-/**
- * Cảnh báo khẩn khi Facebook chặn.
- *
- * Viết rõ việc cần làm chứ không chỉ báo lỗi: lúc nhận tin này người dùng thường
- * đang làm việc khác, cần biết ngay phải làm gì.
- */
-export async function notifyCircuitBreakerTripped(reason: string, screenshotPath: string | null): Promise<void> {
-    const lines = [
-        "🛑 ĐÃ DỪNG ĐĂNG BÀI LÊN FACEBOOK",
-        "",
-        reason,
-        "",
-        `Thời điểm: ${formatBusinessTime()}`,
-        screenshotPath ? `Ảnh chụp màn hình: ${screenshotPath}` : "",
-        "",
-        "Việc cần làm:",
-        "1. Mở Facebook bằng tay, kiểm tra tài khoản có bị hạn chế gì không",
-        "2. Xử lý xong xuôi thì gõ /resume để chạy lại",
-        "",
-        "Agent sẽ KHÔNG tự thử lại cho tới khi bạn xác nhận.",
-    ];
-
-    await sendNotification(lines.filter(Boolean).join("\n"));
-}
-
 export async function notifyZaloIssue(message: string): Promise<void> {
     await sendNotification(`⚠️ ZALO\n\n${message}`);
-}
-
-export async function notifyStartup(summary: Record<string, unknown>): Promise<void> {
-    const lines = ["🚀 Agent đã khởi động", "", ...Object.entries(summary).map(([key, value]) => `${key}: ${value}`)];
-    await sendNotification(lines.join("\n"));
 }

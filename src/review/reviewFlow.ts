@@ -6,6 +6,8 @@ import { dailyQuotaUsed } from "../facebook/rateLimiter.js";
 import { enqueueJob } from "../jobs/jobQueue.js";
 import { recomposeListing } from "../listings/recompose.js";
 import type { ListingDoc, ListingStatus } from "../models/listing.model.js";
+import { totalTokens } from "../llm/llmUsage.js";
+import { buildDailyReport, formatDateKey } from "../notifier/dailyReport.js";
 import { childLogger } from "../utils/logger.js";
 import { businessDateKey, formatBusinessTime } from "../utils/time.js";
 import { registerCallbackHandler, registerCommand } from "../notifier/telegramBot.js";
@@ -229,25 +231,34 @@ async function stats(): Promise<string> {
 
     if (recent.length === 0) return "Chưa có số liệu nào.";
 
-    const lines = ["📈 THỐNG KÊ 7 NGÀY GẦN NHẤT", ""];
+    const lines = ["📈 7 NGÀY GẦN NHẤT", "(tin trích xuất · bài đăng · token LLM)", ""];
 
     for (const day of recent) {
         const isToday = day._id === businessDateKey();
-        const avgExtract = day.extraction_count > 0 ? Math.round(day.extraction_time_ms_total / day.extraction_count) : 0;
+        const usage = (day.llm ?? {}) as Parameters<typeof totalTokens>[0];
 
         lines.push(
-            `${day._id}${isToday ? " (hôm nay)" : ""}`,
-            `  nhận ${day.listings_received ?? 0} | bỏ qua ${day.listings_ignored ?? 0}`,
+            `${formatDateKey(day._id)}${isToday ? " (hôm nay)" : ""}`,
+            `  📥 trích xuất ${day.extraction_count ?? 0} (bỏ qua ${day.listings_ignored ?? 0})`,
             // Tách "chờ duyệt" khỏi "hiển thị": gộp lại sẽ làm thống kê trông đẹp hơn thực tế,
             // vì bài chờ duyệt chưa ai trên nhóm nhìn thấy và vẫn có thể bị từ chối hẳn.
-            `  đã hiển thị ${day.posts_success ?? 0} | chờ duyệt ${day.posts_pending_approval ?? 0}` +
-                ` | thất bại ${day.posts_failed ?? 0}`,
-            avgExtract > 0 ? `  trích xuất trung bình ${(avgExtract / 1000).toFixed(1)}s` : "",
+            `  📤 hiển thị ${day.posts_success ?? 0} · chờ duyệt ${day.posts_pending_approval ?? 0}` +
+                ` · lỗi ${day.posts_failed ?? 0}`,
+            `  🤖 ${totalTokens(usage).toLocaleString("vi-VN")} token`,
             "",
         );
     }
 
-    return lines.filter((line) => line !== undefined).join("\n");
+    lines.push("Chi tiết một ngày: /report hoặc /report YYYY-MM-DD");
+    return lines.join("\n");
+}
+
+/** `/report` = hôm nay tính tới giờ này; `/report 2026-11-30` = một ngày cụ thể. */
+async function report(arg: string | undefined): Promise<string> {
+    const value = arg?.trim();
+    if (!value) return buildDailyReport(businessDateKey());
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return "Dùng: /report hoặc /report YYYY-MM-DD (ví dụ /report 2026-11-30)";
+    return buildDailyReport(value);
 }
 
 export async function retry(code: string): Promise<string> {
@@ -259,27 +270,35 @@ export async function retry(code: string): Promise<string> {
 
     return result.ok ? `🔄 ${result.message}` : `Không thử lại được: ${result.message}`;
 }
-async function clear(): Promise<string> {
-    // Bạn có thể viết logic xoá dữ liệu trong DB ở đây nếu muốn
-    return "Đã xoá lịch sử thông báo cho anh iuu ";
-}
 
 function help(): string {
     return [
         "📖 CÁC LỆNH",
         "",
-        "/status — tình trạng hệ thống",
-        "/stats — thống kê 7 ngày",
+        "Xem số liệu",
+        "/report — báo cáo hôm nay: tin trích xuất, bài đăng, token, khách nhắn",
+        "/report YYYY-MM-DD — báo cáo một ngày cụ thể",
+        "/stats — tóm tắt 7 ngày gần nhất",
+        "/status — tình trạng hệ thống (Zalo, Facebook, hàng đợi)",
+        "",
+        "Điều khiển đăng bài",
+        "/pause — tạm dừng đăng bài",
+        "/resume — chạy lại sau khi đã kiểm tra tài khoản",
+        "",
+        "Xử lý tin",
         "/approve <mã> — duyệt tin chờ",
         "/reject <mã> — bỏ qua tin",
         "/edit <mã> <trường>=<giá trị> — sửa dữ liệu rồi soạn lại",
         "/retry <mã> — soạn lại và xếp lịch đăng lại",
-        "/pause — tạm dừng đăng bài",
-        "/resume — chạy lại sau khi đã kiểm tra tài khoản",
-        "/clear — Dọn dẹp dữ liệu",
         "",
-        "Mã tin là 6 ký tự cuối của id, hiện trong thông báo.",
+        `Báo cáo ngày tự gửi lúc ${formatMinuteOfDay(env.DAILY_REPORT_AT)}. Ngoài ra chỉ báo khi cần bạn làm gì đó: ` +
+            "tin cần duyệt, khách mới nhắn (mỗi người 1 lần), Facebook/Zalo dừng, bài không rõ đã đăng chưa, " +
+            "LLM bắt đầu tốn tiền, đĩa đầy.",
     ].join("\n");
+}
+
+function formatMinuteOfDay(minute: number): string {
+    return `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`;
 }
 
 /** Gắn toàn bộ lệnh và nút bấm vào bot. Gọi một lần lúc khởi động. */
@@ -288,7 +307,7 @@ export function registerReviewCommands(): void {
     registerCommand("help", () => help());
     registerCommand("status", () => status());
     registerCommand("stats", () => stats());
-    registerCommand("clear", () => clear());
+    registerCommand("report", (args) => report(args[0]));
     registerCommand("approve", (args) => approve(args[0] ?? ""));
     registerCommand("reject", (args) => reject(args[0] ?? ""));
     registerCommand("edit", (args) => edit(args));

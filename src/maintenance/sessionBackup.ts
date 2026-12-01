@@ -1,3 +1,4 @@
+import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { env } from "../config/env.js";
@@ -68,6 +69,28 @@ async function copySession(source: string, destination: string): Promise<boolean
     });
 
     return true;
+}
+
+/**
+ * Thời điểm của bản sao lưu mới nhất (kể cả bản do script đăng nhập tạo), null nếu chưa có bản nào.
+ * Lịch bảo trì dựa vào đây để biết đã tới hạn sao lưu chưa, thay vì canh một giờ cố định trong tuần.
+ */
+export async function latestBackupAt(): Promise<Date | null> {
+    const backupRoot = path.resolve(env.SESSION_BACKUP_DIR);
+    let entries: Dirent[];
+    try {
+        entries = await fs.readdir(backupRoot, { withFileTypes: true });
+    } catch {
+        return null; // Chưa từng sao lưu -> thư mục chưa tồn tại.
+    }
+
+    let latest: Date | null = null;
+    for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const stat = await fs.stat(path.join(backupRoot, entry.name));
+        if (!latest || stat.mtime > latest) latest = stat.mtime;
+    }
+    return latest;
 }
 
 /** Xoá bớt bản sao lưu cũ, chỉ giữ `SESSION_BACKUP_KEEP` bản mới nhất. */

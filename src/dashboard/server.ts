@@ -44,7 +44,7 @@ async function connectMongoForever(): Promise<void> {
 async function notifyCrash(info: CrashInfo): Promise<void> {
     if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
     // Chỉ báo lần chết ĐẦU của một chuỗi. Agent chết lặp lại (.env hỏng, mất mạng) thì cứ mỗi lần
-    // chạy lại lại báo một tin — kênh điều khiển thành rác đúng như lý do notifyExtracted chỉ báo tin ready.
+    // chạy lại lại báo một tin — kênh điều khiển thành rác (xem notifier/notifyEvents.ts: chỉ báo việc cần làm ngay).
     if (info.streak > 1) return;
 
     const text = [

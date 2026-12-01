@@ -7,6 +7,7 @@ export const COLLECTIONS = {
     appState: "app_state",
     dailyMetrics: "daily_metrics",
     fbInboxThreads: "fb_inbox_threads",
+    zaloDmContacts: "zalo_dm_contacts",
 } as const;
 
 /** `app_state` là document singleton duy nhất. */

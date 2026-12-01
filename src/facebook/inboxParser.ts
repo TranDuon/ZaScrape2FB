@@ -135,6 +135,20 @@ export function detectActivity(row: InboxRow, known: KnownThread | null, now: Da
     return estimate.getTime() > known.last_activity_at.getTime() + ACTIVITY_TOLERANCE_MS ? "new_message" : "none";
 }
 
+/**
+ * Có báo Telegram cho hội thoại này không: có hoạt động mới VÀ hội thoại CHƯA từng được báo.
+ * Mỗi hội thoại chỉ báo một lần (từ 2026-12-01) — khách nhắn tiếp, hay nhãn thời gian nhảy làm
+ * `detectActivity` tưởng có tin mới, đều không báo lại.
+ */
+export function shouldAlertThread(
+    row: InboxRow,
+    known: (KnownThread & { last_notified_at: Date | null }) | null,
+    now: Date,
+): boolean {
+    if (known?.last_notified_at) return false;
+    return detectActivity(row, known, now) !== "none";
+}
+
 /** Mốc tin cuối suy từ nhãn — chỉ khi nhãn tính bằng phút, ngoài ra null. */
 export function estimateLastActivity(row: InboxRow, now: Date): Date | null {
     if (row.ageMinutes === null || row.ageMinutes >= PRECISE_AGE_LIMIT_MINUTES) return null;

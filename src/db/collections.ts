@@ -8,6 +8,7 @@ import type { PostHistoryDoc } from "../models/postHistory.model.js";
 import type { AppStateDoc } from "../models/appState.model.js";
 import type { DailyMetricsDoc } from "../models/dailyMetrics.model.js";
 import type { FbInboxThreadDoc } from "../models/fbInboxThread.model.js";
+import type { ZaloDmContactDoc } from "../models/zaloDmContact.model.js";
 
 export const listings = (): Collection<ListingDoc> => getDb().collection<ListingDoc>(COLLECTIONS.listings);
 export const groups = (): Collection<GroupDoc> => getDb().collection<GroupDoc>(COLLECTIONS.groups);
@@ -19,3 +20,5 @@ export const dailyMetrics = (): Collection<DailyMetricsDoc> =>
     getDb().collection<DailyMetricsDoc>(COLLECTIONS.dailyMetrics);
 export const fbInboxThreads = (): Collection<FbInboxThreadDoc> =>
     getDb().collection<FbInboxThreadDoc>(COLLECTIONS.fbInboxThreads);
+export const zaloDmContacts = (): Collection<ZaloDmContactDoc> =>
+    getDb().collection<ZaloDmContactDoc>(COLLECTIONS.zaloDmContacts);

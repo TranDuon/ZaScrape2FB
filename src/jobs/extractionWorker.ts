@@ -9,7 +9,7 @@ import type { JobDoc } from "../models/job.model.js";
 import type { ListingDoc, ListingStatus } from "../models/listing.model.js";
 import { backoffDelay } from "../utils/delay.js";
 import { childLogger } from "../utils/logger.js";
-import { notifyExtracted, notifyNeedsReview } from "../notifier/notifyEvents.js";
+import { notifyNeedsReview } from "../notifier/notifyEvents.js";
 import { relocateListingImages } from "../zalo/mediaDownloader.js";
 import { collectJobBatch } from "./batchCollector.js";
 import { completeJob, enqueueJob, failJob } from "./jobQueue.js";
@@ -75,6 +75,8 @@ async function applyOutcome(job: JobDoc, listing: ListingDoc, outcome: Extractio
 
     if (decision.status === "ignored") {
         await incrementDailyMetric("listings_ignored");
+    } else if (decision.status === "needs_review") {
+        await incrementDailyMetric("listings_needs_review");
     }
 
     // Chỉ tin đủ tiêu chuẩn mới đi tiếp sang bước soạn bài.
@@ -90,12 +92,9 @@ async function applyOutcome(job: JobDoc, listing: ListingDoc, outcome: Extractio
         if (updated) await notifyNeedsReview(updated as ListingDoc, decision.reason);
     }
 
-    // Báo phòng vừa bóc tách được — CHỈ với tin đi tiếp. Tin `ignored` chiếm phần lớn lưu lượng
-    // nhóm Zalo (trò chuyện, banner hoa hồng, tuyển CTV); báo hết thì Telegram thành spam và
-    // người dùng bắt đầu bỏ qua cả thông báo quan trọng. Tin `needs_review` đã báo ở trên rồi.
-    if (decision.status === "ready") {
-        await notifyExtracted({ ...listing, parsed_data: outcome.parsedData, images } as ListingDoc);
-    }
+    // Tin `ready` KHÔNG báo từng tin nữa (từ 2026-12-01): chỉ cộng vào báo cáo cuối ngày
+    // (notifier/dailyReport.ts). Báo từng phòng làm Telegram ngập, người dùng bỏ qua luôn cả
+    // những thông báo cần hành động.
 
     log.info(
         {

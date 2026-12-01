@@ -50,5 +50,12 @@ export interface AppStateDoc {
     disk_warning?: {
         last_notified_date: string | null;
     };
+    /**
+     * Ngày (YYYY-MM-DD giờ VN) gần nhất đã gửi báo cáo tổng hợp lên Telegram — chống gửi trùng khi
+     * khởi động lại và để bù báo cáo hôm qua nếu máy ngủ đúng giờ gửi. Thêm từ 2026-12-01, đọc qua `?? null`.
+     */
+    daily_report?: {
+        last_sent_date: string | null;
+    };
     updated_at: Date;
 }

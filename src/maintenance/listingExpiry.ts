@@ -10,8 +10,13 @@
  *    không có mốc hết hạn thì tồn đọng chỉ có tăng, và `post_jobs` ở trạng thái `pending` KHÔNG
  *    có TTL nào dọn (TTL chỉ áp cho job đã kết thúc) — cuối cùng chạm trần 512MB của Atlas M0.
  *
- * Chỉ đụng tới tin CHƯA từng lên Facebook (`ready`/`queued`/`needs_review`). Tin đã `posted` giữ
- * nguyên làm lịch sử; tin `failed`/`duplicate` cũng giữ vì `/retry` còn dùng tới.
+ * Chỉ đụng tới tin CHƯA từng lên Facebook (`ready`/`queued`/`needs_review`/`failed`). Tin đã
+ * `posted` giữ nguyên làm lịch sử.
+ *
+ * `failed` có mặt từ 2026-10-04: trước đó nó được giữ vì `/retry` còn soạn lại được, nhưng `/retry`
+ * một phòng quá hạn chính là đăng lại phòng nhiều khả năng đã cho thuê — đúng thứ lý do 1 ở trên
+ * cấm. Giữ lại chỉ khiến ảnh của nó nằm trên đĩa mãi (dọn ảnh bỏ qua `failed`): bốn tin `failed`
+ * từ 25/8 vẫn còn ảnh tới tận 4/10.
  */
 import { listings, postJobs } from "../db/collections.js";
 import { childLogger } from "../utils/logger.js";
@@ -20,8 +25,8 @@ import type { ListingStatus } from "../models/listing.model.js";
 
 const log = childLogger("maintenance:expiry");
 
-/** Trạng thái của tin còn đang chờ tới lượt đăng — chỉ những trạng thái này mới bị hết hạn. */
-const PENDING_STATUSES: ListingStatus[] = ["ready", "queued", "needs_review"];
+/** Trạng thái của tin chưa lên Facebook — chỉ những trạng thái này mới bị hết hạn. */
+const PENDING_STATUSES: ListingStatus[] = ["ready", "queued", "needs_review", "failed"];
 
 export interface ExpiryResult {
     listingsExpired: number;

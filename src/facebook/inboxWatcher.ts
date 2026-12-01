@@ -3,6 +3,7 @@ import type { Page } from "playwright";
 import { APP_STATE_ID } from "../config/constants.js";
 import { env } from "../config/env.js";
 import { appState, fbInboxThreads } from "../db/collections.js";
+import { incrementDailyMetric } from "../db/indexes.js";
 import { tripCircuitBreaker, type NotifyFn } from "../jobs/postingWorker.js";
 import type { FbInboxThreadDoc } from "../models/fbInboxThread.model.js";
 import { childLogger } from "../utils/logger.js";
@@ -10,7 +11,7 @@ import { captureScreenshot, detectCheckpoint } from "./checkpointDetector.js";
 import { getBrowserContext, humanPause, withBrowserLock } from "./fbBrowser.js";
 import {
     E2EE_PREVIEW,
-    detectActivity,
+    shouldAlertThread,
     estimateLastActivity,
     formatAge,
     parseInboxRow,
@@ -97,7 +98,7 @@ function describeRow(row: InboxRow): string[] {
 }
 
 function newMessagesText(rows: InboxRow[]): string {
-    const lines = [`💬 Facebook: ${rows.length} cuộc trò chuyện có tin nhắn mới (tài khoản đăng bài)`, ""];
+    const lines = [`💬 Facebook: ${rows.length} cuộc trò chuyện có người MỚI nhắn (tài khoản đăng bài, mỗi cuộc chỉ báo 1 lần)`, ""];
     for (const row of rows.slice(0, MAX_LINES_IN_SUMMARY)) lines.push(...describeRow(row));
     if (rows.length > MAX_LINES_IN_SUMMARY) lines.push(`… và ${rows.length - MAX_LINES_IN_SUMMARY} cuộc khác`);
     lines.push("", 'Trả lời bằng Messenger của tài khoản đăng bài. Tin của người lạ nằm ở mục "Tin nhắn đang chờ".');
@@ -124,7 +125,7 @@ function baselineText(rows: InboxRow[]): string {
         lines.push(`• ${row.name} — ${row.folder === "requests" ? "đang chờ" : "hộp thư chính"} — ${formatAge(row.ageMinutes)}`);
     }
     if (waiting.length > MAX_LINES_IN_SUMMARY) lines.push(`… và ${waiting.length - MAX_LINES_IN_SUMMARY} cuộc khác`);
-    lines.push("", "Từ giờ agent sẽ báo ngay khi có tin nhắn mới.");
+    lines.push("", "Từ giờ agent báo ngay khi có người MỚI nhắn — mỗi cuộc trò chuyện chỉ báo một lần.");
     return lines.join("\n");
 }
 
@@ -145,8 +146,11 @@ async function diffAndStore(rows: InboxRow[], now: Date): Promise<{ alerts: Inbo
 
     for (const row of rows) {
         const previous: FbInboxThreadDoc | undefined = known.get(row.threadId);
-        const verdict = baseline ? "none" : detectActivity(row, previous ?? null, now);
-        if (verdict !== "none") alerts.push(row);
+        const alert = !baseline && shouldAlertThread(row, previous ?? null, now);
+        if (alert) alerts.push(row);
+        // Bản tổng hợp lần đầu đã nhắc tới các hội thoại đang chờ trả lời — coi như đã báo, để chúng
+        // không bị báo lại lần nữa khi khách nhắn tiếp (mỗi hội thoại chỉ báo một lần).
+        const notifiedNow = alert || (baseline && !row.fromSelf);
 
         const estimate = estimateLastActivity(row, now);
         const prevActivity = previous?.last_activity_at ?? null;
@@ -163,9 +167,9 @@ async function diffAndStore(rows: InboxRow[], now: Date): Promise<{ alerts: Inbo
                     preview: row.preview,
                     last_activity_at: lastActivity,
                     last_seen_at: now,
-                    ...(verdict !== "none" ? { last_notified_at: now } : {}),
+                    ...(notifiedNow ? { last_notified_at: now } : {}),
                 },
-                $setOnInsert: { first_seen_at: now, ...(verdict === "none" ? { last_notified_at: null } : {}) },
+                $setOnInsert: { first_seen_at: now, ...(notifiedNow ? {} : { last_notified_at: null }) },
             },
             { upsert: true },
         );
@@ -230,6 +234,7 @@ export async function checkInboxOnce(notify: NotifyFn): Promise<InboxCheckResult
                 await notify(baselineText(rows));
             } else if (alerts.length > 0) {
                 await notify(newMessagesText(alerts));
+                await incrementDailyMetric("customer_dm_facebook", alerts.length);
             }
 
             log.info(

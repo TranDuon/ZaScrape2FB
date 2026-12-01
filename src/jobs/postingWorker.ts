@@ -258,20 +258,8 @@ async function processJob(job: JobDoc, notify: NotifyFn): Promise<JobOutcome> {
             outcome.pendingApproval ? "Đã gửi bài, đang chờ quản trị viên duyệt" : "Đã đăng bài thành công",
         );
 
-        // Kèm nhãn phòng: một phòng đăng lên nhiều nhóm và nhiều phòng chạy xen kẽ trong ngày,
-        // nên thông báo chỉ có tên nhóm thì không biết bài vừa lên là phòng nào.
-        //
-        // Hai câu chữ phải khác nhau rõ rệt. "Đã đăng" mà thực ra còn nằm chờ duyệt là báo cáo
-        // sai: người dùng mở nhóm ra không thấy bài đâu, và cũng không biết là cần vào chờ duyệt.
-        await notify(
-            outcome.pendingApproval
-                ? `⏳ Đã gửi ${listingLabel(listing)}
-   vào nhóm "${group.name}" (${outcome.imagesUploaded} ảnh)
-   Nhóm bật kiểm duyệt — bài ĐANG CHỜ quản trị viên duyệt, chưa hiển thị trên nhóm.`
-                : `✅ Đã đăng ${listingLabel(listing)}
-   lên nhóm "${group.name}" (${outcome.imagesUploaded} ảnh)
-   Bài đã hiển thị trên nhóm.`,
-        );
+        // Không báo Telegram từng bài (từ 2026-12-01): "hiển thị" và "chờ duyệt" được đếm tách nhau
+        // trong daily_metrics và báo một lần trong báo cáo cuối ngày (notifier/dailyReport.ts).
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
 
@@ -300,9 +288,12 @@ async function processJob(job: JobDoc, notify: NotifyFn): Promise<JobOutcome> {
         const verdict = await failJob(job, error, backoff);
 
         if (verdict === "failed") {
-            log.error({ listing_id: listingId, group: group.name, err: message }, "Đăng bài thất bại hẳn");
-            await notify(`⚠️ Không đăng được ${listingLabel(listing)}
-   lên nhóm "${group.name}": ${message}`);
+            // Không báo từng bài lỗi — đã đếm vào posts_failed, hiện trong báo cáo cuối ngày.
+            // Lỗi nghiêm trọng (Facebook chặn) đi đường cầu dao ở trên và vẫn báo ngay.
+            log.error(
+                { listing_id: listingId, label: listingLabel(listing), group: group.name, err: message },
+                "Đăng bài thất bại hẳn",
+            );
             await updateListingProgress(listingId);
         } else {
             log.warn({ group: group.name, backoff_ms: backoff, err: message }, "Sẽ thử đăng lại");

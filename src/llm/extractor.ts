@@ -63,7 +63,7 @@ export interface ExtractionOutcome {
      * Token của CẢ LẦN GỌI, không phải của riêng tin này — một lần gọi phục vụ cả lô.
      * Luôn đọc kèm `batchSize`: cộng dồn `usage` qua từng tin sẽ đếm lô N tin thành N lần.
      */
-    usage: { input_tokens: number | null; output_tokens: number | null };
+    usage: { input_tokens: number | null; output_tokens: number | null; thinking_tokens: number | null };
     /** Số tin dùng chung lần gọi này. Chia `usage` cho nó mới ra chi phí thực của một tin. */
     batchSize: number;
     imagesSent: number;
@@ -217,6 +217,8 @@ export async function extractListings(batch: ListingDoc[]): Promise<ExtractionIt
 
     const response = await generateJson({
         model: env.GEMINI_EXTRACTION_MODEL,
+        task: "extract",
+        items: batch.length,
         systemInstruction: SYSTEM_INSTRUCTION,
         parts: [{ text: header }, ...parts],
         responseSchema: BATCH_GEMINI_RESPONSE_SCHEMA,
@@ -274,7 +276,7 @@ export async function extractListings(batch: ListingDoc[]): Promise<ExtractionIt
             outcome: {
                 result: item,
                 parsedData: toParsedData(item),
-                model: env.GEMINI_EXTRACTION_MODEL,
+                model: response.model_used,
                 promptVersion: EXTRACTION_PROMPT_VERSION,
                 durationMs: response.duration_ms,
                 usage: response.usage,

@@ -27,6 +27,27 @@ cp .env.example .env      # rồi điền MONGODB_URI (Atlas) và GEMINI_API_KEY
 Lấy Gemini API key miễn phí tại <https://aistudio.google.com/apikey>.
 Để trống `GEMINI_API_KEY` thì agent vẫn chạy và vẫn lưu tin nhắn Zalo — chỉ riêng worker trích xuất không hoạt động.
 
+### Nhiều nhà cung cấp LLM: miễn phí trước, trả phí sau cùng
+
+Mỗi lần gọi LLM (trích xuất, soạn bài) thử lần lượt:
+
+```
+GEMINI_FREE_API_KEY → GROQ_API_KEY → Cloudflare (CLOUDFLARE_ACCOUNT_ID + _API_TOKEN) → GEMINI_API_KEY
+```
+
+Bên nào để trống thì bỏ qua. Một bên hết hạn ngạch ngày thì agent nhớ và đi thẳng bên kế tiếp tới
+khi được cấp lại; model quá tải thì chỉ chuyển sang bên **miễn phí** khác, không bao giờ sang key trả
+phí. `ALT_LLM_TASKS` chọn bước nào được dùng Groq/Cloudflare (mặc định cả `extract,compose`).
+
+Sau khi thêm hoặc đổi key, chạy:
+
+```bash
+npm run check:llm            # thử từng bên với prompt + schema thật, in bài soạn để đọc so giọng văn
+npm run check:llm -- groq    # chỉ một bên
+```
+
+Mỗi bên tốn 2 lượt gọi; lệnh chỉ đọc MongoDB, không ghi gì.
+
 ## Đăng nhập Zalo (chạy tay một lần)
 
 ```bash
@@ -178,13 +199,17 @@ Bot chỉ nghe lệnh từ đúng chat ID này — người lạ biết token c�
 
 | Lệnh | Tác dụng |
 |---|---|
+| `/report` | Báo cáo hôm nay (tính tới giờ gọi): tin trích xuất, bài đăng (hiển thị / chờ duyệt / lỗi), token LLM theo từng bên, khách mới nhắn |
+| `/report YYYY-MM-DD` | Báo cáo một ngày cụ thể |
+| `/stats` | Tóm tắt 7 ngày: tin trích xuất, bài đăng, token (lấy từ `daily_metrics`, sống lâu hơn TTL 7 ngày của lịch sử job) |
 | `/status` | Tình trạng Zalo, Facebook, số job đang chờ |
-| `/stats` | Thống kê 7 ngày (lấy từ `daily_metrics`, sống lâu hơn TTL 7 ngày của lịch sử job) |
 | `/approve <mã>` | Duyệt tin đang chờ → soạn bài và xếp lịch đăng |
 | `/reject <mã>` | Bỏ qua tin |
 | `/edit <mã> <trường>=<giá trị>` | Sửa dữ liệu; nếu đã xếp lịch thì huỷ job chưa chạy và soạn lại |
 | `/retry <mã>` | Soạn lại và xếp lịch đăng lại |
 | `/pause` / `/resume` | Ngắt / mở cầu dao đăng bài |
+
+**Bot tự gửi gì:** một báo cáo tổng hợp mỗi ngày lúc `DAILY_REPORT_AT` (mặc định 23:30; máy ngủ lúc đó thì sáng hôm sau gửi bù), luôn kèm cảnh báo nếu cầu dao Facebook/Zalo đang ngắt. Ngoài ra chỉ báo khi cần bạn làm gì: tin cần duyệt, khách MỚI nhắn Zalo/Messenger (mỗi cuộc trò chuyện chỉ báo 1 lần), cầu dao ngắt, bài không rõ đã đăng chưa, LLM bắt đầu tốn tiền hoặc hết sạch, đĩa đầy, sao lưu lỗi. Không còn báo từng tin trích xuất, từng bài đăng hay mỗi lần khởi động.
 
 Nếu Telegram không dùng được (ISP chặn, token hỏng), mở cầu dao bằng dòng lệnh:
 
@@ -211,8 +236,9 @@ ssh -L 3100:127.0.0.1:3100 user@vps
 ## Log & dọn dẹp đĩa
 
 Log ghi ra `logs/app.<ngày>.<số>.log` (xoay vòng theo ngày, tự xoá file cũ hơn `LOG_RETENTION_DAYS`),
-song song với in ra console như trước. Ảnh của tin đăng đã `posted`/`ignored`/`rejected` và screenshot
-checkpoint mồ côi được tự dọn mỗi ngày lúc 3h15 sáng giờ VN; đĩa vượt `DISK_USAGE_WARN_PERCENT` (mặc
+song song với in ra console như trước. Ảnh của tin đăng đã `posted`/`ignored`/`rejected`/`expired` (cũ hơn
+`IMAGE_RETENTION_DAYS`, mặc định 7 ngày) và screenshot checkpoint mồ côi được tự dọn mỗi giờ, kèm một
+lượt chạy bù ngay sau khi agent khởi động; đĩa vượt `DISK_USAGE_WARN_PERCENT` (mặc
 định 85%) thì có Telegram báo (tối đa 1 lần/ngày, không nhắn lại mỗi giờ).
 
 ```bash

@@ -30,10 +30,14 @@ npm run typecheck             # tsc --noEmit, no separate build step (tsx runs T
 
 npm run login:zalo            # one-time interactive QR login, writes data/zalo-session/
 npm run list:threads          # list all Zalo groups + IDs, to populate ZALO_ALLOWED_THREAD_IDS
+npm run list:fbgroups         # list FB groups the posting account joined, marks [MỚI] vs already in DB
+                               # (read-only; stop the agent first — the Chrome profile is single-process)
 npm run check:db              # verify Atlas connection + index creation
 npm run check:listings        # inspect recently saved listings in MongoDB
 npm run check:stuck [hours]   # find only what's WRONG: stuck listings, failed jobs, unknown posts,
                                # tripped breakers. Exits 1 if anything found. Main soak-test tool.
+npm run check:llm [provider]  # probe each LLM provider (gemini-free/groq/cloudflare/gemini-paid) with the
+                               # real prompts on recent listings; prints captions to compare. 2 calls each.
 npm run inject -- --list      # list injectable sample listings
 npm run inject -- 0           # inject a listing as if Zalo just received it (see note below)
 npm run reset-db              # wipe listings for a clean local test run
@@ -44,8 +48,8 @@ npm run backup:sessions       # snapshot Zalo session + FB browser profile into 
 npm test                      # vitest, test/unit/*.test.ts: messageBatcher/messageParser, confidenceGate,
                                # numberParser, scheduleLogic, time, activeWindows, llmBatch (index mapping),
                                # batchCollector, areaMatcher, composeBudget, composedText,
-                               # pendingApproval, postingOnce, dailyQuota, inboxParser,
-                               # directMessageAlert — no API
+                               # pendingApproval, postingOnce, dailyQuota, inboxParser, llmFallback, llmUsage, jsonSchema,
+                               # directMessageAlert, dailyReport — no API
 npm run test:watch            # vitest in watch mode
 npm run test:extractor        # runs test/fixtures/sample-messages.json through real Gemini calls
 npm run test:jobqueue         # concurrent-claim + retry-after-failure, against real Atlas, self-cleaning
@@ -381,6 +385,71 @@ day of quota. With request-level batching (previous section) the same dump costs
 arithmetic, and note that raising `POST_VARIATION_COUNT` or adding groups multiplies the compose
 side specifically.
 
+**Since 2026-10-19 every LLM call walks a provider chain: free first, paid last.**
+`geminiClient.generateJson` builds an ordered candidate list —
+`gemini-free (primary, FALLBACK_MODEL) → groq → cloudflare → gemini-paid (primary, FALLBACK_MODEL)`
+— from whichever of `GEMINI_FREE_API_KEY`, `GROQ_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`+`_API_TOKEN`,
+`GEMINI_API_KEY` are set. One free account per *different* provider is legitimate; several
+accounts at the *same* provider to multiply its free quota is circumventing its limits (Google APIs
+ToS §2(d)) and was deliberately not built. `exhaustedUntil` is keyed by `provider:model`. Rules
+`test/unit/llmFallback.test.ts` locks:
+
+- **Transient errors (503/500/per-minute 429) never move to a paid candidate** — only to another
+  model on the same provider or a later *free* provider. Overload isn't fixed by paying. Mutation-
+  checked: marking gemini-paid as free fails a test.
+- Daily-quota 429 → mark exhausted until that provider's reset (Pacific midnight for Gemini, UTC
+  midnight for Cloudflare, `retry-after` or 1 h for Groq) and move to the next candidate.
+- A broken key (400 `API_KEY_INVALID`/401/403) skips the whole provider instead of failing the job.
+- On Groq/Cloudflare only, 400/404/413/422 (schema rejected, invalid JSON back, request over Groq's
+  8K tokens/min) skip that provider **for this call only** — not marked exhausted, since a smaller
+  request may pass. On Gemini those stay fatal, as before.
+- Requests with images skip Groq/Cloudflare (`vision: false`); `ALT_LLM_TASKS` (`extract,compose`)
+  decides which steps may use them — drop `compose` if their captions lose the v3 voice.
+- Every switch moves strictly forward in the list, so the loop always terminates.
+
+The non-Gemini side goes through `openAiCompatProvider.ts` (plain `fetch` to `/chat/completions`),
+and its schema is **generated**, never hand-written: `jsonSchema.ts` converts the Google `Schema`
+to OpenAI strict JSON Schema (`additionalProperties: false`, every property in `required`,
+"optional" expressed as a `null` union, `null` added to nullable enums, unsupported keywords
+dropped). `test/unit/jsonSchema.test.ts` runs the strict rules over the two *real* schemas so a new
+field can't silently break Groq. Groq uses `strict: true`; Cloudflare only has non-guaranteed JSON
+mode, so the schema is also repeated in its system prompt and code fences are stripped — zod
+remains the real contract. **Cloudflare must always get an explicit `max_tokens` (8192)**: Workers
+AI defaults to 256 output tokens, which cut every extraction and compose batch mid-JSON on the
+first real run (2026-10-19); `finish_reason: "length"` is now reported as truncation, not as a
+generic "invalid JSON". Cloudflare's default is `llama-3.3-70b` because its `gpt-oss-120b` is
+not on the JSON-mode model list. `npm run check:llm [provider]` probes each configured provider
+with the real prompts on recent MongoDB listings (read-only) and prints the captions plus a check
+for banned phrases / all-caps / prices — run it after adding a key, since a schema or key error
+otherwise surfaces only on the day Gemini free runs out. `GenerateJsonResult.model_used`
+(`gemini-free:gemini-3.5-flash`, `groq:openai/gpt-oss-120b`) is what extraction/compose outcomes
+now record as `listings.extraction_meta.model` / `composed_post.model`, so `{"composed_post.model":
+{"$regex": "^gemini-paid:"}}` finds every listing that cost money (records before 2026-10-19 hold
+the bare model name).
+
+**LLM spend is tracked per provider per VN day in `daily_metrics.llm.<provider>`** (`calls`,
+`input_tokens`, `output_tokens`, `thinking_tokens`, `extract_items`, `compose_items`).
+`geminiClient` doesn't touch Mongo or Telegram itself: it emits `LlmEvent`s (`usage` after every
+successful call, `exhausted` when a *whole provider* — every model of it — runs out, its key breaks,
+or its credits are gone) to a sink that `index.ts` wires to `llm/llmUsage.ts` via
+`startLlmUsageTracking()`. Tests and `check:llm` attach no sink, so they write nothing. `llmUsage`
+processes events through one promise queue (so an exhaustion message reads totals that include
+every earlier call), and sends a Telegram message **only when it needs action** (since 2026-12-01,
+`exhaustionNeedsAlert`): the next provider is `gemini-paid` ("bắt đầu TỐN TIỀN"), nothing is left,
+or a key/credit problem. A free provider running out and handing over to another free one is routine
+(Gemini free is 20 calls/day/model) and only logs at INFO. Still one message per provider per quota
+window (in-memory debounce — extraction and compose can hit the same 429 together; a restart may
+repeat it once). The per-provider table now lives in the daily report and `/report` (the `/llm`
+command was folded into it). Totals are per VN day while providers reset on their
+own clocks — the message says so rather than pretending they line up. Locked by
+`test/unit/llmUsage.test.ts` and the sink test in `llmFallback.test.ts`.
+
+**Thinking tokens are the hidden cost.** `usageMetadata.candidatesTokenCount` excludes
+`thoughtsTokenCount`, yet thinking is billed at the output rate. Measured 2026-10-19 on
+`gemini-3.5-flash` with no `thinkingConfig`: 7–8 visible output tokens alongside 239–344 thinking
+tokens. Logs only showed `output_tokens` until then, which made ~10K output tokens/day look like
+the whole bill. `usage.thinking_tokens` is now logged next to it — read both before judging cost.
+
 ### Gộp lô lời gọi Gemini: the quota unit is the *request*, not the token
 
 Free-tier and prepay quotas both meter **`generateContent` calls**, so putting N listings in one
@@ -557,6 +626,17 @@ nothing. Simulated at tick 20, 4,000 days:
   undeliverable at tick 20** — re-derive before trimming them, and note the morning window runs at
   the 3/hour ceiling (backlog from overnight arrivals), the densest posting of the day.
 
+**Since 2026-10-26: 40 posts/day, by widening the windows — the tick stays at 20.** At the old
+9.5 window-hours a 40 cap would have delivered ~28/day, the rest rolling into carry-over and then
+expiring. Of the two ways to add slots, the user chose longer windows over a 15-minute tick:
+`ACTIVE_WINDOWS=06:30-09:30,10:30-14:00,16:00-23:00` (13.5 h ≈ 40 slots) keeps the 3-posts/hour
+ceiling the account has run safely at, whereas a tick of 15 raises it to 4/hour — the burst shape
+that got the previous account rate-limited. Stagger went to 20–25 (its floor must stay ≥ the tick);
+at this volume it only spreads posts *within* one compose batch, since `staggeredSchedule`'s offset
+restarts for each batch, so the tick alone sets delivery. Per-group interval went 120 → 75 minutes
+in MongoDB the same day. Expect ~37–38 same-day posts when Diamond Homes 3 dumps at ~7h30 (the
+slots before that are spent on carry-overs). Trimming any window now costs posts directly.
+
 At a 20-minute tick the 8h–22h window holds 42 slots against a 10/day cap, so the pacing costs no
 posting capacity.
 
@@ -690,11 +770,32 @@ nhóm X" alone cannot tell you *which* room went up. The label always ends with 
 because every control command (`/retry`, `/edit`, `/reject`) takes that id — a notification without
 it forces the user through `/status` to find it again.
 
-`notifyExtracted` fires **only for listings that reach `ready`**. Zalo group traffic is mostly
-chatter, commission banners and recruiting posts that end up `ignored`; announcing all of them
-turns the control channel into noise and trains the user to ignore the messages that matter.
-`needs_review` listings already get their own notification with inline buttons, so they are not
-announced twice.
+**Since 2026-12-01 routine events are not announced one by one — one daily report replaces them.**
+Per-room "đã trích xuất", per-post "đã đăng / chờ duyệt / lỗi", the startup message, the Zalo
+reconnect-gap warning and free-provider LLM exhaustion all became log lines; their numbers land in
+`daily_metrics` and go out once a day from `src/notifier/dailyReport.ts` (extracted / usable /
+needs review / ignored, composed, posts shown / pending approval / failed, LLM tokens per provider,
+new customer conversations). Why: the per-event stream had grown to dozens of messages a day and was
+being ignored — the Facebook breaker sat tripped from 2026-11-25 to 12-01 with nobody noticing. The
+report therefore **always prints a tripped breaker** (Facebook or Zalo), so a stopped pipeline can't
+stay silent for more than a day. Rules that are easy to break:
+
+- **Due-date logic, not a cron at the send time.** A 15-minute check (+ 90 s after startup) compares
+  `app_state.daily_report.last_sent_date` with `reportDueDates()`: today once past `DAILY_REPORT_AT`
+  (23:30, after the last posting window), and yesterday if it was never sent (laptop asleep at
+  23:30). Only **one** missed day is caught up — `/stats` covers the week. node-cron doesn't replay
+  missed ticks, which is the whole reason for this shape. Locked by `test/unit/dailyReport.test.ts`.
+- **Still sent immediately** — only what needs the user to act: `needs_review` (inline buttons), a
+  new customer conversation (once each, below), Facebook/Zalo breaker trips, `unknown` posts
+  (stale reaper), LLM going paid / nothing left / broken key, disk full, failed backup, Messenger
+  unreadable 3×, dashboard crash. Adding a routine notification back undoes the point — count it in
+  `daily_metrics` and print it in `formatDailyReport` instead.
+- New counters (`listings_needs_review`, `customer_dm_zalo`, `customer_dm_facebook`) are absent on
+  older documents — always read through `?? 0`.
+
+Commands since the same date: `/report [YYYY-MM-DD]` (today so far, or a given day), `/stats`
+(7 days: extracted, posts, tokens), `/status`, `/pause`, `/resume`, `/approve`, `/reject`, `/edit`,
+`/retry`. `/llm` and a stub `/clear` were removed.
 
 `/resume` is the only *Telegram* way to clear the Facebook circuit breaker, and nothing clears it
 automatically. `npm run resume` is the CLI fallback, and it exists to break a specific deadlock:
@@ -715,9 +816,11 @@ were landing in a folder nobody opened, on an account nobody had on their phone.
 listing, and never reaches the batcher (with `ZALO_ALLOWED_THREAD_IDS` empty it used to be batched
 as a listing). Friends are loaded with `api.getAllFriends()` on each (re)connect and every 6 h, so the
 alert can say **NGƯỜI LẠ** — Zalo files strangers under "Tin nhắn từ người lạ", which is the part
-that gets missed. `SenderCooldown` sends the *first* message of a burst immediately and folds the rest
-for `ZALO_DM_ALERT_COOLDOWN_MINUTES`; customers type in several short lines and one alert per line
-trains the user to ignore the channel. It only reads and notifies — auto-replying from a personal
+that gets missed. **Each conversation is announced exactly once, ever** (since 2026-12-01, replacing
+a 10-minute per-sender cooldown that re-alerted every time a customer came back): the first message
+inserts `{_id: threadId}` into `zalo_dm_contacts`, and a duplicate-key error means "already told" —
+atomic, and it survives restarts. Customers type in several short lines and return over days; the
+first alert is what gets the user to open Zalo. It only reads and notifies — auto-replying from a personal
 account over an unofficial API is the fastest way to get the number banned.
 
 **Messenger** (`src/facebook/inboxWatcher.ts` + pure `inboxParser.ts`): on `FB_INBOX_CHECK_CRON`
@@ -743,7 +846,11 @@ browser, reads `/messages/` and `/messages/requests/`, closes the tab, and diffs
   placeholders normalise to one value so switching between them isn't "new".
 - **First run (empty collection) is a baseline**: it stores everything and sends ONE summary of
   conversations whose last message isn't ours, newest first, instead of N "new message" alerts.
-  Deleting `fb_inbox_threads` re-runs it.
+  Deleting `fb_inbox_threads` re-runs it. Threads named in that summary get `last_notified_at` set.
+- **Each conversation alerts once, ever (since 2026-12-01)**: `shouldAlertThread` returns false as
+  soon as `last_notified_at` is set, whatever `detectActivity` thinks — so neither a returning
+  customer nor a relative-age label jumping can re-alert. A thread first seen with our own message
+  last (`last_notified_at: null`) still alerts the first time the customer writes.
 - Three consecutive unreadable reads (no rows, no checkpoint) send one Telegram warning: an empty
   inbox and a changed UI look identical from one read.
 
@@ -771,8 +878,9 @@ metered per group and an unused slot is **not** picked up by another group: the 
 most of its good rooms while the quiet one never spends its allocation. Measured over the logs, the
 three watched threads produced 35 / 11 / 8 listings — a 4× spread.
 
-**Current setup (2026-10-13): two threads — Diamond Homes 3 at 15, Pham Dinh Dat at 5,
-20 listings/day.** Dat Tphomes was removed on 2026-10-13 because the group stopped operating, and
+**Current setup (2026-10-26): two threads — Diamond Homes 3 (posted by Bùi Thu Hằng) at 30,
+Pham Dinh Dat at 10, 40 listings/day**, doubled from 15 / 5 together with `MAX_POSTS_PER_DAY` 20 → 40.
+Dat Tphomes was removed on 2026-10-13 because the group stopped operating, and
 its 5 went to Diamond Homes 3 (before that, from 2026-09-17: 10 / 5 / 5 across all three; Diamond
 Homes 3 alone at 10 from 2026-08-27 and 15 from 2026-09-15). Turning a thread off belongs in `ZALO_ALLOWED_THREAD_IDS`, not in an
 override of `:0` — the allowlist drops the message in `isAllowed` before batching or parsing costs
@@ -789,9 +897,9 @@ and silently voided the safeguard.
 The chain is meant to be read as one thing — change one number and re-derive the others:
 
 ```
-Σ per-thread caps                          = listings in       (15+5   = 20)
-MAX_POSTS_PER_DAY / MAX_GROUPS_PER_LISTING = listings composed (20/1   = 20)
-listings composed × MAX_GROUPS_PER_LISTING = posts out         (20 × 1 = 20)
+Σ per-thread caps                          = listings in       (30+10  = 40)
+MAX_POSTS_PER_DAY / MAX_GROUPS_PER_LISTING = listings composed (40/1   = 40)
+listings composed × MAX_GROUPS_PER_LISTING = posts out         (40 × 1 = 40)
 ```
 
 Intake and posting capacity now balance exactly. Roughly 24% of intake still ends as
@@ -803,6 +911,14 @@ account had already joined, chosen by listings-per-group gap: Cầu Giấy 9.7 �
 Hà Đông 6 → 1; two Triều Khúc/Tân Triều groups carry a hand-declared `Thanh Trì` area so rooms there
 stop failing closed). Only add groups the account is already a member of — posting into a
 non-member group fails, and auto-joining many groups is itself a spam signal.
+
+**75 active groups since 2026-10-26**: the 25 joined groups not yet in the DB, found with
+`npm run list:fbgroups` (73 joined in total). Six needed a hand-declared `areas`: four Hà Nội-wide
+groups get all 13 districts, HANU gets Thanh Xuân + Nam Từ Liêm, and "Hai Bà Trưng, Minh Khai" gets
+only Hai Bà Trưng because the `minh khai` alias resolves to the Bắc Từ Liêm ward. Two DB groups
+(`TÌM TRỌ NAM TỪ LIÊM` …1767222497531391, `Tìm Phòng Trọ Đống Đa- Ba Đình - Thanh Xuân` …605109991280427)
+did not appear in the joined list that day despite posts on 10-20/10-22 — check membership if their
+posts start failing.
 
 Group capacity is not the binding constraint and was checked before raising the number: 28 active
 groups × 5 posts/day configured = 140/day, and the tightest district the watched thread produces
@@ -818,16 +934,17 @@ after the fact.
 
 ### Stale listings expire — freshness is a correctness property here
 
-`maintenance/listingExpiry.ts` flips `ready`/`queued`/`needs_review` listings older than
+`maintenance/listingExpiry.ts` flips `ready`/`queued`/`needs_review`/`failed` listings older than
 `LISTING_MAX_AGE_DAYS` (default 2) to the `expired` status and cancels their `pending` jobs.
 A room advertised three days ago is usually already rented, so posting it burns one of the day's
 10 slots *and* costs credibility with readers. It also bounds the queue: `post_jobs` has no TTL
 on `pending` (only on `finished_at`), so without expiry a permanent intake surplus grows the
 collection until it hits Atlas M0's 512MB.
 
-`expired` counts as terminal in `imageCleanup`, and the expiry cron runs at 3:00 — fifteen minutes
-*before* the image sweep — so a listing that expires tonight has its disk reclaimed in the same
-maintenance window rather than a day later.
+`expired` counts as terminal in `imageCleanup`, and expiry runs immediately *before* the image
+sweep in the same hourly housekeeping pass. `failed` was added on 2026-10-04: it used to be kept for
+`/retry`, but retrying a room past the age limit is exactly the stale post this rule forbids, and
+since image cleanup skips `failed`, four failed listings from 08-25 still held their photos on 10-04.
 
 Two selection rules exist for the same reason:
 - **`compose_post` claims newest-first** (`ClaimOrder` in `jobQueue.ts`). FIFO over a backlog means
@@ -847,7 +964,7 @@ safely make. Three settings are derived from one another and must be reasoned ab
 
 ```
 MAX_POSTS_PER_DAY / MAX_GROUPS_PER_LISTING = listings composed per day
-        20        /          1             =       20
+        40        /          1             =       40
 ```
 
 **Keep `MAX_GROUPS_PER_LISTING <= POST_VARIATION_COUNT`.** `assignVariations` hands out variations
@@ -1019,9 +1136,9 @@ the wall. The worker used to report every non-throwing post as `✅ Đã đăng`
 report: the user opens the group, sees nothing, and has no idea the post is sitting in a queue.
 `PostOutcome.pendingApproval` now splits them — `post_history.status` gets a distinct
 `pending_approval`, `daily_metrics` counts `posts_pending_approval` separately from `posts_success`
-(gluing them together makes the daily stats look better than reality), and the Telegram message says
-`⏳ Đã gửi … bài ĐANG CHỜ quản trị viên duyệt, chưa hiển thị trên nhóm` versus
-`✅ Đã đăng … Bài đã hiển thị trên nhóm`.
+(gluing them together makes the daily stats look better than reality), and the daily report prints
+them as separate numbers (`đã hiển thị` / `chờ duyệt`). Until 2026-12-01 each post also got its own
+Telegram message (`⏳ Đã gửi … ĐANG CHỜ` vs `✅ Đã đăng`); per-post messages were dropped then.
 
 **Pending approval deliberately takes the success path in every other respect.** It calls
 `completeJob`, `recordSuccessfulPost` and `updateListingProgress` exactly like a live post, and it
@@ -1095,19 +1212,32 @@ already-timestamped JSON, one just re-renders it prettily.
 
 ### Maintenance runs on its own internal cron, separate from the posting scheduler
 
-`src/maintenance/cronJobs.ts` (`startMaintenanceScheduler`, started from `src/index.ts`) owns four
-`node-cron` tasks, all deliberately independent of the Facebook posting scheduler and its circuit
-breaker — when posting is tripped the disk still fills up and stuck posts still need reporting, so
-this work must keep running precisely when the posting side has stopped:
+`src/maintenance/cronJobs.ts` (`startMaintenanceScheduler`, started from `src/index.ts`) owns three
+`node-cron` tasks plus a startup catch-up, all deliberately independent of the Facebook posting
+scheduler and its circuit breaker — when posting is tripped the disk still fills up and stuck posts
+still need reporting, so this work must keep running precisely when the posting side has stopped:
 
-- daily 3:15am — image/screenshot cleanup (below)
+- hourly at :07, and once 2 min after startup — housekeeping: listing expiry → image/screenshot
+  cleanup → session backup if the newest backup is older than 7 days (below)
 - hourly — disk usage check (below)
 - every 10 min — `stalePostReaper` (see "Facebook automation" section)
-- Sunday 3:45am — `sessionBackup` (below)
+
+**Nothing is pinned to a time of night any more.** Until 2026-10-04 expiry ran at 3:00, image
+cleanup at 3:15 and backup Sunday 3:45. The agent runs on a laptop that sleeps at 3 am, and
+node-cron does not replay ticks missed during sleep: over three weeks expiry ran on exactly one
+night, `data/images` grew to 585MB, and the newest session backup was from 08-27. "Hourly + catch-up
+at startup" means the work runs whenever the machine is awake. All three are cheap and safe midday:
+expiry only cancels `pending` jobs, cleanup only touches terminal listings, and the backup takes
+`withBrowserLock` and **closes the browser before copying** — with the inbox watcher the browser is
+open nearly all day, and a live Chrome profile is half-written SQLite (on Windows `Cookies` is
+locked outright). The next post or inbox check reopens it. A failed backup waits 24 h before
+retrying so an hourly schedule can't page hourly. Backup age comes from the newest folder in
+`SESSION_BACKUP_DIR`, so the backups the login scripts make count too.
 
 **Image cleanup** (`src/maintenance/imageCleanup.ts`) deletes the whole per-listing image directory
-for listings whose `status` is `posted`/`ignored`/`rejected` — the state machine's true terminal
-states — and older than `IMAGE_RETENTION_DAYS`. It deliberately excludes `failed`/`duplicate`:
+for listings whose `status` is `posted`/`ignored`/`rejected`/`expired` — the state machine's true
+terminal states — and older than `IMAGE_RETENTION_DAYS` (7 since 2026-10-04; 30 kept ~450MB of
+photos of already-published rooms, which have no further use). It deliberately excludes `failed`/`duplicate`:
 `/retry` can still recompose those and needs the original images, so cleaning them would silently
 break a future retry. After deleting a directory the listing doc is updated in place
 (`storage: "none"`, `local_path: null`) so MongoDB stops claiming images exist that are gone.
@@ -1132,7 +1262,7 @@ copy off the VPS. What matters is `Default/Network/Cookies` (note: modern Chrome
 `Network/`, not directly in `Default/`), `Default/Local Storage`, and `Default/Preferences`. Both
 login scripts call `backupSessions()` right after a successful login, which is both when the profile
 is cleanest (browser just closed, no half-written SQLite) and when it's most valuable — nobody wants
-to redo a manual Facebook login. The weekly cron notifies on failure, because silently having no
+to redo a manual Facebook login. The weekly backup notifies on failure, because silently having no
 backup is only discovered at the worst possible moment.
 
 The `scripts/cleanup-images.ts` and `scripts/backup-sessions.ts` CLIs are thin wrappers over these

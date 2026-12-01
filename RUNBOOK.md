@@ -187,9 +187,10 @@ nâng dung lượng ổ.
    2026-10-04: log dừng 02:40, Event Viewer → System có sự kiện **1073** ("restart/shutdown ... failed")
    lúc 02:56. Cách xử lý: chạy lại `wscript scripts\autostart\launch-hidden.vbs` (hoặc đăng xuất rồi
    đăng nhập lại).
-6. **Máy ngủ thì agent cũng ngủ.** Các việc cron lúc 3h sáng (cho tin quá hạn hết hiệu lực, dọn ảnh,
-   sao lưu phiên Chủ nhật) chỉ chạy được những đêm máy còn thức. Kiểm tra:
-   `grep -l listings_expired logs/app.*.log`.
+6. **Máy ngủ thì agent cũng ngủ.** Trước 2026-10-04, các việc bảo trì canh giờ cố định lúc 3h sáng
+   (cho tin quá hạn hết hiệu lực, dọn ảnh, sao lưu phiên Chủ nhật) nên chỉ chạy được những đêm máy còn
+   thức. Nay chúng chạy mỗi giờ và chạy bù 2 phút sau khi agent khởi động, nên máy thức lúc nào là
+   chạy lúc đó. Kiểm tra: `grep -h "maintenance:" logs/app.<ngày>.1.log | tail`.
 
 ---
 
@@ -204,8 +205,8 @@ nâng dung lượng ổ.
 
 ## Sự cố 9 — Hệ thống soạn bài, xếp lịch nhưng KHÔNG đăng gì cả
 
-Dấu hiệu: Telegram vẫn báo "Đã trích xuất từ Zalo…" đều đặn nhưng nhiều giờ/nhiều ngày không có một
-tin "✅ Đã đăng…" nào; `/status` cho thấy nhiều tin ở trạng thái `queued`; cầu dao **không** ngắt.
+Dấu hiệu: báo cáo ngày trên Telegram có "trích xuất" và "đã soạn bài" đều đặn nhưng "Bài đăng: 0 đã hiển thị" nhiều ngày liền
+(hoặc `/report` trong ngày); `/status` cho thấy nhiều tin ở trạng thái `queued`; cầu dao **không** ngắt.
 
 1. `npm run check:stuck` — mục "Job đến hạn nhưng chưa chạy" nay tự loại trừ các lý do chính đáng.
    Nếu nó báo `[!] N job quá hạn ... mà KHÔNG có lý do chính đáng` thì bộ điều phối thật sự đã hỏng.

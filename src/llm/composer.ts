@@ -26,7 +26,7 @@ export interface ComposeOutcome {
     promptVersion: string;
     durationMs: number;
     /** Token của CẢ LẦN GỌI — đọc kèm `batchSize`, xem chú thích ở ExtractionOutcome. */
-    usage: { input_tokens: number | null; output_tokens: number | null };
+    usage: { input_tokens: number | null; output_tokens: number | null; thinking_tokens: number | null };
     /** Số phòng dùng chung lần gọi này. */
     batchSize: number;
 }
@@ -79,6 +79,8 @@ export async function composePosts(
 
     const response = await generateJson({
         model: env.GEMINI_COMPOSER_MODEL,
+        task: "compose",
+        items: batch.length,
         systemInstruction: COMPOSER_SYSTEM_INSTRUCTION,
         prompt: buildComposerPrompt(items),
         responseSchema: COMPOSER_RESPONSE_SCHEMA,
@@ -149,7 +151,7 @@ export async function composePosts(
             ok: true as const,
             outcome: {
                 variations,
-                model: env.GEMINI_COMPOSER_MODEL,
+                model: response.model_used,
                 promptVersion: COMPOSER_PROMPT_VERSION,
                 durationMs: response.duration_ms,
                 usage: response.usage,

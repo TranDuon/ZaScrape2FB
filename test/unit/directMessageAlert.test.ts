@@ -1,31 +1,69 @@
 import { describe, expect, it } from "vitest";
 import type { Message } from "zca-js";
-import { SenderCooldown, describeMessage } from "../../src/zalo/directMessageAlert.js";
+import { DirectMessageAlert, describeMessage, type FirstContactStore } from "../../src/zalo/directMessageAlert.js";
 
 function dm(msgType: string, content: unknown): Message {
     return { type: 0, threadId: "u1", isSelf: false, data: { msgType, content, uidFrom: "u1" } } as unknown as Message;
 }
 
-describe("SenderCooldown", () => {
-    it("tin đầu tiên luôn báo ngay, tin dồn sau đó trong khoảng nguội thì gộp", () => {
-        const cooldown = new SenderCooldown(10 * 60_000);
-        expect(cooldown.check("u1", 0)).toEqual({ notify: true, suppressed: 0 });
-        expect(cooldown.check("u1", 60_000).notify).toBe(false);
-        expect(cooldown.check("u1", 120_000).notify).toBe(false);
-        // Hết nguội: báo lại, kèm số tin đã gộp.
-        expect(cooldown.check("u1", 11 * 60_000)).toEqual({ notify: true, suppressed: 2 });
+/** Kho giả trong bộ nhớ, cùng hợp đồng với kho MongoDB: claim true đúng một lần mỗi cuộc. */
+function memoryStore(): FirstContactStore & { seen: Set<string> } {
+    const seen = new Set<string>();
+    return {
+        seen,
+        async claim(threadId) {
+            if (seen.has(threadId)) return false;
+            seen.add(threadId);
+            return true;
+        },
+    };
+}
+
+function textDm(threadId: string, text: string): Message {
+    return {
+        type: 1,
+        threadId,
+        isSelf: false,
+        data: { msgType: "webchat", content: text, uidFrom: threadId, dName: `Khách ${threadId}`, ts: "1764570000000" },
+    } as unknown as Message;
+}
+
+describe("DirectMessageAlert — mỗi cuộc trò chuyện chỉ báo một lần", () => {
+    it("báo tin đầu tiên, KHÔNG báo các tin sau của cùng người dù cách bao lâu", async () => {
+        const sent: string[] = [];
+        let counted = 0;
+        const alert = new DirectMessageAlert((text) => void sent.push(text), memoryStore(), async () => {
+            counted += 1;
+        });
+
+        await alert.handle(textDm("u1", "chào bạn"));
+        await alert.handle(textDm("u1", "phòng còn không"));
+        await alert.handle(textDm("u1", "giá bao nhiêu"));
+
+        expect(sent).toHaveLength(1);
+        expect(sent[0]).toContain("chào bạn");
+        expect(counted).toBe(1);
     });
 
-    it("mỗi người một khoảng nguội riêng", () => {
-        const cooldown = new SenderCooldown(10 * 60_000);
-        cooldown.check("u1", 0);
-        expect(cooldown.check("u2", 1_000).notify).toBe(true);
+    it("người khác thì vẫn báo", async () => {
+        const sent: string[] = [];
+        const alert = new DirectMessageAlert((text) => void sent.push(text), memoryStore(), async () => undefined);
+
+        await alert.handle(textDm("u1", "a"));
+        await alert.handle(textDm("u2", "b"));
+
+        expect(sent).toHaveLength(2);
     });
 
-    it("khoảng nguội 0 = báo mọi tin", () => {
-        const cooldown = new SenderCooldown(0);
-        cooldown.check("u1", 0);
-        expect(cooldown.check("u1", 0).notify).toBe(true);
+    it("kho đã nhớ cuộc trò chuyện (agent khởi động lại) thì không báo", async () => {
+        const sent: string[] = [];
+        const store = memoryStore();
+        store.seen.add("u1");
+        const alert = new DirectMessageAlert((text) => void sent.push(text), store, async () => undefined);
+
+        await alert.handle(textDm("u1", "em hỏi lại phòng"));
+
+        expect(sent).toHaveLength(0);
     });
 });
 

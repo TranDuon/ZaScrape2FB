@@ -66,17 +66,47 @@ const envSchema = z.object({
     ZALO_RECONNECT_MAX_ATTEMPTS: z.coerce.number().int().positive().default(5),
     ZALO_RECONNECT_MAX_BACKOFF_MS: z.coerce.number().int().positive().default(300_000),
     // Báo tin nhắn RIÊNG (1-1) gửi tới tài khoản Zalo của agent lên Telegram — khách nhắn hỏi phòng,
-    // nhất là người lạ (Zalo dồn vào mục "Tin nhắn từ người lạ", rất dễ sót). Mỗi người chỉ báo một
-    // lần trong ZALO_DM_ALERT_COOLDOWN_MINUTES để khách nhắn liền 10 dòng không thành 10 thông báo.
+    // nhất là người lạ (Zalo dồn vào mục "Tin nhắn từ người lạ", rất dễ sót). Mỗi cuộc trò chuyện chỉ
+    // báo MỘT lần (nhớ trong MongoDB `zalo_dm_contacts`), không báo lại khi khách nhắn tiếp.
     ZALO_DM_ALERT_ENABLED: z
         .string()
         .default("true")
         .transform((value) => value === "true" || value === "1"),
-    ZALO_DM_ALERT_COOLDOWN_MINUTES: z.coerce.number().int().min(0).default(10),
+    // Giờ gửi báo cáo tổng hợp ngày lên Telegram (HH:MM giờ VN). Để sau khung đăng cuối cùng; máy
+    // ngủ đúng giờ này thì sáng hôm sau gửi bù báo cáo của hôm qua.
+    DAILY_REPORT_AT: z
+        .string()
+        .default("23:30")
+        .refine((value) => /^([01]\d|2[0-3]):[0-5]\d$/.test(value.trim()), "DAILY_REPORT_AT phải dạng HH:MM")
+        .transform((value) => {
+            const [hours, minutes] = value.trim().split(":").map(Number) as [number, number];
+            return hours * 60 + minutes;
+        }),
 
     // GEMINI_API_KEY để rỗng vẫn khởi động được: listener Zalo phải chạy tiếp
     // dù chưa cấu hình LLM. Worker trích xuất sẽ tự tắt và báo rõ lý do.
     GEMINI_API_KEY: z.string().default(""),
+    // Key của một tài khoản gói MIỄN PHÍ, luôn được thử TRƯỚC. Chỉ khi nó hết hạn ngạch ngày
+    // (mọi model) hoặc hỏng thì mới rơi xuống GEMINI_API_KEY (trả phí). Để rỗng = chỉ dùng key trả phí.
+    GEMINI_FREE_API_KEY: z.string().default(""),
+    // Nhà cung cấp miễn phí khác, xếp SAU Gemini miễn phí và TRƯỚC Gemini trả phí. Để rỗng = bỏ qua.
+    GROQ_API_KEY: z.string().default(""),
+    GROQ_MODEL: z.string().default("openai/gpt-oss-120b"),
+    CLOUDFLARE_ACCOUNT_ID: z.string().default(""),
+    CLOUDFLARE_API_TOKEN: z.string().default(""),
+    // gpt-oss-120b của Cloudflare KHÔNG nằm trong danh sách model hỗ trợ JSON mode; llama-3.3-70b có.
+    CLOUDFLARE_MODEL: z.string().default("@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
+    // Tác vụ nào được rơi sang Groq/Cloudflare: "extract", "compose", hoặc cả hai (mặc định).
+    // Bỏ "compose" nếu bài do model khác viết không giữ được giọng văn — trích xuất thì đã có zod chặn.
+    ALT_LLM_TASKS: z
+        .string()
+        .default("extract,compose")
+        .transform((value) =>
+            value
+                .split(",")
+                .map((task) => task.trim())
+                .filter((task): task is "extract" | "compose" => task === "extract" || task === "compose"),
+        ),
     GEMINI_EXTRACTION_MODEL: z.string().default("gemini-3.5-flash"),
     MAX_IMAGES_PER_EXTRACTION: z.coerce.number().int().min(0).max(16).default(4),
     EXTRACTION_IMAGE_MAX_DIMENSION: z.coerce.number().int().positive().default(1024),
@@ -207,9 +237,11 @@ const envSchema = z.object({
     LISTING_MAX_AGE_DAYS: z.coerce.number().int().positive().default(2),
 
     JOB_HISTORY_RETENTION_DAYS: z.coerce.number().int().positive().default(7),
-    // Ảnh của tin đăng đã ở trạng thái chung cuộc (posted/ignored/rejected) và đủ cũ thì bị xoá
-    // khỏi đĩa — ảnh KHÔNG nằm trong MongoDB nên không có TTL index nào tự lo việc này.
-    IMAGE_RETENTION_DAYS: z.coerce.number().int().positive().default(30),
+    // Ảnh của tin đăng đã ở trạng thái chung cuộc (posted/ignored/rejected/expired) và đủ cũ thì bị
+    // xoá khỏi đĩa — ảnh KHÔNG nằm trong MongoDB nên không có TTL index nào tự lo việc này. 7 ngày
+    // (từ 2026-10-04, trước là 30): đăng xong thì ảnh không còn dùng vào việc gì, và 30 ngày đã giữ
+    // ~450MB ảnh của tin đã đăng trên ổ laptop.
+    IMAGE_RETENTION_DAYS: z.coerce.number().int().positive().default(7),
     // Cảnh báo qua Telegram khi ổ đĩa vượt ngưỡng này (%). Kiểm tra mỗi giờ, không phải mỗi tick.
     DISK_USAGE_WARN_PERCENT: z.coerce.number().min(1).max(100).default(85),
 
