@@ -43,6 +43,8 @@
         "cleanup:images": "tsx scripts/cleanup-images.ts",
         "prebackup:sessions": "node scripts/ensure-utf8-console.mjs",
         "backup:sessions": "tsx scripts/backup-sessions.ts",
+        "prebackup:db": "node scripts/ensure-utf8-console.mjs",
+        "backup:db": "tsx scripts/backup-db.ts",
         "pretest:extractor": "node scripts/ensure-utf8-console.mjs",
         "test:extractor": "tsx test/extractor.manual.ts",
         "pretest": "node scripts/ensure-utf8-console.mjs",

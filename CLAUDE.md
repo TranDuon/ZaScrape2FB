@@ -44,12 +44,13 @@ npm run reset-db              # wipe listings for a clean local test run
 npm run cleanup:images        # delete images/screenshots past retention (see IMAGE_RETENTION_DAYS)
 npm run cleanup:images -- --force   # ignore retention age, delete everything eligible by status now
 npm run backup:sessions       # snapshot Zalo session + FB browser profile into SESSION_BACKUP_DIR
+npm run backup:db             # dump every MongoDB collection to DB_BACKUP_DIR as .jsonl.gz (agent does it daily)
 
 npm test                      # vitest, test/unit/*.test.ts: messageBatcher/messageParser, confidenceGate,
                                # numberParser, scheduleLogic, time, activeWindows, llmBatch (index mapping),
                                # batchCollector, areaMatcher, composeBudget, composedText,
                                # pendingApproval, postingOnce, dailyQuota, inboxParser, llmFallback, llmUsage, jsonSchema,
-                               # directMessageAlert, dailyReport — no API
+                               # directMessageAlert, dailyReport, dbBackup — no API
 npm run test:watch            # vitest in watch mode
 npm run test:extractor        # runs test/fixtures/sample-messages.json through real Gemini calls
 npm run test:jobqueue         # concurrent-claim + retry-after-failure, against real Atlas, self-cleaning
@@ -113,10 +114,12 @@ All phases from `plan.md` are implemented, phases 1-9. Deployment artifacts live
 [RUNBOOK.md](RUNBOOK.md). The only thing left of the single-account build is what code can't do:
 running it live for several days on the VPS and watching for stuck states.
 
-**Phase 10 — VPS deploy (Google Cloud) + multi-Facebook-account routing is planned but not started**,
-see the "Deploy VPS + đa tài khoản Facebook" section near the end of `plan.md` for the locked-in
-decisions (Google Cloud, fixed area→account routing on `areaMatcher.ts`, deploy-then-soak-then-expand
-ordering) before re-planning the detailed steps.
+**Phase 10 — VPS deploy + multi-Facebook-account routing.** Part A (single-account deploy) moved
+from Google Cloud to **Azure** on 2026-12-01 and its repo side is done (see "Deployment" below and
+RUNBOOK "Triển khai lên Azure"); provisioning the VM and the soak run are the user's next steps.
+Part B (multi-account) is not started — see "Deploy VPS + đa tài khoản Facebook" near the end of
+`plan.md` for the locked-in decisions (fixed area→account routing on `areaMatcher.ts`,
+deploy-then-soak-then-expand ordering) before re-planning it.
 
 ### Job queue is the coordination primitive, not a library
 
@@ -1331,6 +1334,27 @@ calculation shifts by 7 hours on a UTC VPS), pin a single instance, and allow ~4
 Facebook re-login. The pm2 config is `.cjs` because `package.json` sets `"type": "module"` and pm2
 `require()`s its config; it also sends pm2's own logs to `/dev/null` since pino-roll already writes
 and rotates `logs/`.
+
+**Target since 2026-12-01: one Azure VM (Azure for Students), cheapest viable size.** `plan.md` had
+chosen Google Cloud; switched because the user has student credit. B1s x64 (1 GB) + 3 GB swap,
+resize to B1ms (2 GB) if it thrashes — measured on the laptop: agent ~380 MB + Chrome ~470 MB idle.
+`deploy/setup-ubuntu.sh` (idempotent: TZ, swap, Node 22, Google Chrome, Xvfb/x11vnc, Vietnamese
+fonts, `npm ci`, installs but does **not** enable the unit) and `deploy/vnc.sh` (virtual display for
+the two login scripts, VNC bound to localhost only, reached over an SSH tunnel). Step-by-step in
+RUNBOOK "Triển khai lên Azure". Things in the unit that look like hardening but would break Chrome
+and must stay off: `NoNewPrivileges` (Ubuntu 24.04 restricts unprivileged user namespaces, so Chrome
+falls back to the setuid `chrome-sandbox`, which `NoNewPrivileges` disables) and `ProtectHome`
+(Chrome writes `~/.pki`, `~/.cache`). The unit also does **not** use `EnvironmentFile=.env` —
+systemd's parser keeps trailing `# comments` as part of values; the agent loads `.env` via dotenv
+as everywhere else, and the unit's own `Environment=` lines (`TZ`, `FB_HEADLESS=true`) win because
+dotenv never overrides. `.gitattributes` forces LF on `*.sh`/`*.service` — they're edited on Windows.
+
+**MongoDB is backed up by the agent itself** (`src/maintenance/dbBackup.ts`, `npm run backup:db`),
+not `mongodump`: daily from the hourly housekeeping pass (due when the newest backup is > 20 h old),
+one `<collection>.jsonl.gz` per collection as canonical EJSON (keeps ObjectId/Date types; restorable
+with `mongoimport --mode upsert`), written to a `.partial` dir and renamed so a half-written backup
+never looks valid, `DB_BACKUP_KEEP` (7) kept. Same reasoning as log rotation: no extra tool to
+install on every machine. Atlas M0 has no backups of its own.
 
 Operational procedures (checkpoint recovery, session restore, disk full, Zalo kicked) live in
 [RUNBOOK.md](RUNBOOK.md) — update it alongside any change to failure handling.

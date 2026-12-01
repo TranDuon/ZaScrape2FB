@@ -1,9 +1,8 @@
 # systemd unit cho Sale Room Agent.
 #
-# Cài đặt trên VPS:
-#   sudo cp deploy/sale-room-agent.service /etc/systemd/system/
-#   sudo nano /etc/systemd/system/sale-room-agent.service   # sửa User/WorkingDirectory cho đúng
-#   sudo systemctl daemon-reload
+# Cài đặt: `sudo bash deploy/setup-ubuntu.sh` tự chép file này vào /etc/systemd/system/ và thay
+# User / đường dẫn cho khớp máy (mặc định User=azureuser, /opt/sale-room-agent). Bật SAU khi đã
+# đăng nhập Facebook + Zalo trên chính máy này:
 #   sudo systemctl enable --now sale-room-agent
 #
 # Theo dõi:
@@ -12,6 +11,9 @@
 #
 # Log chi tiết vẫn nằm trong logs/app.<ngày>.<n>.log (pino-roll tự xoay vòng),
 # journalctl chỉ để xem nhanh và bắt lỗi lúc khởi động.
+#
+# Chỉ dùng MỘT trong hai: file này HOẶC deploy/ecosystem.config.cjs (pm2) — và không bao giờ cùng
+# lúc với agent trên máy khác. Hai tiến trình = hai phiên Zalo đá nhau ra.
 
 [Unit]
 Description=Sale Room Agent (Zalo -> MongoDB -> Facebook)
@@ -20,24 +22,33 @@ Documentation=file:///opt/sale-room-agent/RUNBOOK.md
 # đăng nhập Zalo đều hỏng ngay ở giây đầu tiên.
 After=network-online.target
 Wants=network-online.target
+# Quay vòng khởi động lỗi liên tục (ví dụ .env sai) thì dừng hẳn sau 5 lần trong 10 phút, thay vì
+# đăng nhập Zalo lại mỗi 10 giây suốt đêm.
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 Type=simple
 
-# SỬA hai dòng này cho khớp VPS của bạn.
-User=deploy
+# setup-ubuntu.sh thay hai dòng này theo APP_USER / APP_DIR.
+User=azureuser
 WorkingDirectory=/opt/sale-room-agent
 
 # BẮT BUỘC: mọi mốc ngày/giờ nghiệp vụ tính theo giờ VN. Thiếu dòng này thì trên VPS chạy UTC,
 # bộ đếm bài mỗi ngày sẽ reset lúc 7h sáng giờ VN và khung giờ đăng lệch 7 tiếng.
 Environment=TZ=Asia/Ho_Chi_Minh
 Environment=NODE_ENV=production
+# Agent luôn chạy trình duyệt ẩn trên máy chủ; chỉ lúc đăng nhập mới cần màn hình (deploy/vnc.sh).
+# Biến môi trường thắng .env (dotenv không ghi đè), nên .env chép từ laptop để false cũng không sao.
+Environment=FB_HEADLESS=true
+# stdout là journal: pino-pretty chỉ tốn thêm CPU/RAM, log đọc kỹ thì xem logs/*.log.
+Environment=LOG_PRETTY=false
 
-# Đọc secret qua EnvironmentFile thay vì .env: biến không hiện ra trong `ps aux`
-# và user khác trên cùng máy không đọc được. Nhớ: chmod 600 file này.
-EnvironmentFile=/opt/sale-room-agent/.env
+# KHÔNG dùng EnvironmentFile=.env: systemd đọc file theo luật riêng (ghi chú "#" cuối dòng thành một
+# phần giá trị, dấu nháy xử lý khác). Agent tự nạp .env bằng dotenv như trên laptop — giữ .env chmod 600.
 
-ExecStart=/usr/bin/npx tsx src/index.ts
+# Gọi thẳng node thay vì `npx tsx`: bớt một tiến trình npm thường trú (~40 MB) — đáng kể trên VM 1 GB.
+ExecStart=/usr/bin/node --import tsx src/index.ts
 
 # Luôn khởi động lại, kể cả khi thoát mã 0: agent không có trạng thái "chạy xong",
 # thoát ra là bất thường. RestartSec giãn ra để không quay vòng liên tục khi Atlas đang lỗi.
@@ -48,17 +59,20 @@ RestartSec=10
 # hồ sơ hỏng = phải đăng nhập Facebook lại bằng tay). Nhỉnh hơn timeout 30s trong shutdown.ts.
 KillSignal=SIGTERM
 TimeoutStopSec=45
+# Chỉ gửi SIGTERM cho tiến trình chính; shutdown.ts tự đóng Chrome. Gửi cho cả nhóm thì Chrome chết
+# trước khi Playwright kịp đóng hồ sơ.
+KillMode=mixed
 
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=sale-room-agent
 
-# Siết quyền ở mức tối thiểu hợp lý: chỉ được ghi vào chính thư mục dự án.
-NoNewPrivileges=true
+# Siết quyền ở mức không làm hỏng Chrome: /usr, /boot, /etc chỉ đọc. Hai thứ cố ý KHÔNG bật:
+# - ProtectHome: Chrome ghi vào ~/.pki, ~/.cache và lỗi khó hiểu nếu home bị khoá.
+# - NoNewPrivileges: Ubuntu 24.04 chặn user namespace không đặc quyền, Chrome phải lùi về sandbox
+#   setuid (chrome-sandbox) — NoNewPrivileges vô hiệu hoá setuid và Chrome không khởi động được.
 PrivateTmp=true
 ProtectSystem=full
-ProtectHome=read-only
-ReadWritePaths=/opt/sale-room-agent
 
 [Install]
 WantedBy=multi-user.target

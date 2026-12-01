@@ -350,7 +350,7 @@ Chạy test: `npx vitest run` (unit + integration), `npx vitest --watch` (dev mo
 | 7. Scheduler + Notifier + Health | Toàn trình tự động `received→posted`; khung giờ hoạt động 7h–22h + jitter; Telegram commands đủ (kèm `/stats`); health endpoint bind localhost | Theo dõi 1 listing chạy hết pipeline; đặt job `scheduled_at` lúc 2h sáng → verify bị dời sang đầu khung hôm sau; test `/approve /pause /resume /status /stats`; `curl` từ localhost OK, từ IP ngoài bị từ chối |
 | 8. Testing + Monitoring — **Đã xong** | Unit test (vitest), log rotation (`pino-roll`), cleanup ảnh + screenshot mồ côi, disk usage monitoring | `npm test` 36/36 pass; `npx tsc --noEmit` sạch; `npx tsx scripts/cleanup-images.ts` chạy thật trên Atlas không lỗi; `/health` trả `disk_usage_percent` |
 | 9. E2E + hardening + backup — **Đã xong phần code** | Stale job/post reaper (chống đăng trùng); `backup-sessions.ts` + lịch tự động; systemd/pm2 config; [RUNBOOK.md](RUNBOOK.md) | `npm run test:jobqueue` chứng minh job đăng bài KHÔNG requeue sau khi tiến trình chết; reaper quét đúng bản ghi treo và không báo trùng; `npm run backup:sessions` chạy thật: 218MB → 4.5MB, xoay vòng đúng. **Còn lại:** chạy thật vài ngày trên VPS + verify restore |
-| 10. Deploy VPS + đa tài khoản Facebook — **Chưa bắt đầu, kế hoạch đã chốt** | (A) Deploy bản 1-tài-khoản lên VPS Google Cloud thật; (B) mở rộng đăng bài sang 2-3 tài khoản Facebook, route cố định theo khu vực trên nền `areaMatcher.ts` đã có — xem mục "Deploy VPS + đa tài khoản Facebook" bên dưới | A: `test:fbpost --dry-run` chạy trên chính VPS pass, `check:stuck` sạch, sống sót một lần reboot. B: ngắt cầu dao một tài khoản, xác nhận các tài khoản còn lại vẫn đăng bình thường |
+| 10. Deploy VPS + đa tài khoản Facebook — **Chưa bắt đầu, kế hoạch đã chốt** | (A) Deploy bản 1-tài-khoản lên VM Azure (đổi từ Google Cloud ngày 2026-12-01, xem bên dưới); (B) mở rộng đăng bài sang 2-3 tài khoản Facebook, route cố định theo khu vực trên nền `areaMatcher.ts` đã có — xem mục "Deploy VPS + đa tài khoản Facebook" bên dưới | A: `test:fbpost --dry-run` chạy trên chính VPS pass, `check:stuck` sạch, sống sót một lần reboot. B: ngắt cầu dao một tài khoản, xác nhận các tài khoản còn lại vẫn đăng bình thường |
 
 ## Deploy VPS + đa tài khoản Facebook (kế hoạch, chưa triển khai)
 
@@ -359,8 +359,18 @@ deploy bằng subagent, sau đó thiết kế). Người dùng chọn dừng l�
 provision VPS, chưa viết code cho Phần B** — dự định quay lại trong thời gian tới. Ghi ở đây để phiên
 sau không phải làm lại phần khảo sát.
 
+**Cập nhật 2026-12-01 — đổi hạ tầng sang Azure, Phần A đã chuẩn bị xong phía repo.** Người dùng có gói
+**Azure for Students** (100 USD credit/12 tháng, không thẻ, hết credit thì dừng chứ không trừ tiền),
+nên thay Google Cloud. Ưu tiên chi phí thấp nhất: VM **B1s** x64 (1 GB RAM, miễn phí 12 tháng nếu gói
+có) + swap 3 GB, đổi lên B1ms (2 GB) nếu thiếu RAM; Southeast Asia; IP tĩnh; NSG chỉ mở SSH. Đo trên
+laptop: agent ~380 MB + Chrome ~470 MB lúc rảnh. Phía repo đã có: `deploy/setup-ubuntu.sh`,
+`deploy/vnc.sh` (Xvfb + x11vnc chỉ nghe localhost, qua SSH tunnel), systemd unit đã bỏ placeholder,
+sao lưu MongoDB hằng ngày trong app (`npm run backup:db`, thay cho cron `mongodump`). Quy trình từng
+bước: RUNBOOK mục "Triển khai lên Azure". Mọi quyết định khác bên dưới vẫn giữ nguyên (đăng nhập
+mới trên VM, hạ hạn mức rồi ramp lại, systemd thay pm2, làm xong A mới làm B).
+
 **Quyết định đã chốt, không cần hỏi lại:**
-- Hạ tầng: **Google Cloud**, dùng gói credit $300/90 ngày. Máy dev hiện chưa cài `gcloud` CLI —
+- Hạ tầng: ~~**Google Cloud**~~ → **Azure** từ 2026-12-01 (xem đoạn trên). Ghi chú gốc, dùng gói credit $300/90 ngày. Máy dev hiện chưa cài `gcloud` CLI —
   người dùng sẽ tự chạy các lệnh `gcloud`/thao tác Console, hoặc nhờ cài `gcloud` + xác thực OAuth
   khi thực sự bắt tay vào làm.
 - Đa tài khoản chỉ áp dụng cho **phía Facebook đăng bài** (2-3 tài khoản). Zalo giữ nguyên 1 tài
@@ -377,12 +387,12 @@ sau không phải làm lại phần khảo sát.
   `MAX_POSTS_PER_DAY` thấp.
 - systemd được ưu tiên hơn pm2 cho VPS thật (không cần dependency thêm).
 
-**Việc cụ thể còn thiếu, phát hiện lúc khảo sát (chưa fix):**
-- Chưa có git repo (`git init` chưa từng chạy) dù đã có `.gitignore`.
-- `.env.example` thiếu `AGENT_CONTACT_NAME`/`AGENT_CONTACT_PHONE` (có trong `.env` thật).
-- `deploy/sale-room-agent.service` còn placeholder `User=deploy`/`WorkingDirectory=/opt/sale-room-agent`.
-- MongoDB Atlas M0 không tự backup — chưa có cron `mongodump`.
-- `backup:sessions` chỉ lưu trên chính VPS — chưa có bản sao ra ngoài.
+**Việc cụ thể còn thiếu, phát hiện lúc khảo sát** (trạng thái 2026-12-01):
+- ~~Chưa có git repo~~ — đã có, `origin` là GitHub.
+- `.env.example` thiếu `AGENT_CONTACT_NAME`/`AGENT_CONTACT_PHONE` — kiểm tra lại khi deploy.
+- ~~`deploy/sale-room-agent.service` còn placeholder~~ — `setup-ubuntu.sh` tự thay User/đường dẫn.
+- ~~MongoDB Atlas M0 không tự backup~~ — agent tự `backup:db` mỗi ngày vào `data/db-backups/`.
+- `backup:sessions` / `backup:db` chỉ lưu trên chính VM — vẫn phải `scp` về máy định kỳ (RUNBOOK).
 
 **Thiết kế đa tài khoản (Phần B), tóm tắt — chi tiết đầy đủ cần thiết kế lại khi bắt tay code:**
 Collection mới `fb_accounts` (một document/tài khoản: `browser_profile_dir`, `circuit_breaker`,

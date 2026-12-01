@@ -255,26 +255,125 @@ Messenger của tài khoản đăng bài, gồm cả mục "Tin nhắn đang ch�
 
 ---
 
+## Triển khai lên Azure (Azure for Students, chi phí thấp nhất)
+
+Một VM Linux nhỏ chạy agent bằng systemd. Không dùng App Service / Container Apps / Functions: agent
+cần hồ sơ Chrome nằm lâu dài trên đĩa, giữ kết nối Zalo liên tục và chỉ được chạy **đúng một** bản.
+
+### Cấu hình VM
+
+| Mục | Chọn | Vì sao |
+|---|---|---|
+| Image | Ubuntu Server 24.04 LTS **x64** | Google Chrome (`channel: "chrome"`) không có bản Linux ARM — tránh dòng `B*p*` |
+| Size | **B1s** (1 vCPU, 1 GB) — nằm trong dịch vụ miễn phí 12 tháng nếu gói của bạn có | Đo 01/12/2026: agent ~380 MB + Chrome ~470 MB lúc rảnh. Có swap 3 GB bù lúc đăng bài. Chậm/tràn RAM thì **Resize → B1ms** (2 GB) |
+| Region | Southeast Asia (Singapore) | Gần VN nhất |
+| OS disk | Premium SSD **P6 64 GB** (miễn phí 12 tháng nếu có) hoặc Standard SSD 32 GB | |
+| Đăng nhập | SSH public key, user `azureuser` | |
+| Public IP | Standard, **Static** | Cần IP cố định để whitelist trên MongoDB Atlas |
+| Cổng vào (NSG) | **Chỉ 22/SSH, Source = IP của bạn** | Health 3100/4710, dashboard, VNC 5900 tuyệt đối không mở — luôn đi qua SSH tunnel |
+| Tắt | Boot diagnostics dùng managed storage (miễn phí); **không** bật Azure Backup, Bastion, Monitor/Log Analytics, Load Balancer | Toàn thứ tính tiền mà agent không cần |
+
+Trước khi tạo VM: **Cost Management → Budgets → tạo budget 10 USD**, cảnh báo email ở 50% và 90%.
+Kiểm tra mục *Free services* của subscription để biết chính xác gì đang miễn phí — danh sách đổi
+theo thời gian. Không khuyên tắt VM ban đêm để tiết kiệm: listener Zalo chỉ thấy tin nhắn lúc đang
+chạy, tắt máy là mất phòng (đúng vấn đề của laptop ngủ).
+
+### Các bước
+
+1. **MongoDB Atlas → Network Access:** thêm IP tĩnh của VM.
+2. **Lấy mã nguồn lên VM** (repo private thì dùng deploy key hoặc Personal Access Token chỉ đọc):
+   ```bash
+   sudo mkdir -p /opt/sale-room-agent && sudo chown azureuser: /opt/sale-room-agent
+   git clone https://github.com/TranDuon/ZaScrape2FB.git /opt/sale-room-agent
+   ```
+3. **Chép `.env` từ laptop** (không bao giờ qua git), chạy trên máy Windows:
+   ```powershell
+   scp .env azureuser@<IP>:/opt/sale-room-agent/.env
+   ```
+   Đường dẫn trong `.env` (`./data/...`) là tương đối nên dùng được nguyên. `HEALTH_CHECK_PORT` /
+   `DASHBOARD_PORT` đổi sang 4710/4720 chỉ vì Hyper-V trên laptop — trên VM để nguyên cũng được.
+4. **Cài đặt:** `cd /opt/sale-room-agent && sudo bash deploy/setup-ubuntu.sh` — giờ VN, swap 3 GB,
+   Node 22, Google Chrome, Xvfb/x11vnc, font tiếng Việt, `npm ci`, cài (chưa bật) systemd unit.
+   Rồi `npm run typecheck && npm run check:db`.
+5. **TẮT HẲN agent trên laptop** (`npm run dashboard:stop` rồi `npm run autostart:remove`). Hai nơi
+   cùng chạy = hai phiên Zalo đá nhau, ngắt cầu dao Zalo.
+6. **Đăng nhập lại ngay trên VM** — không chép hồ sơ trình duyệt từ laptop sang (đăng nhập từ IP mới
+   bằng cookie cũ là kịch bản dễ dính checkpoint nhất):
+   ```bash
+   bash deploy/vnc.sh start
+   # Trên Windows: ssh -L 5900:localhost:5900 azureuser@<IP>, rồi VNC viewer -> localhost:5900
+   DISPLAY=:99 FB_HEADLESS=false npm run login:facebook
+   npm run login:zalo     # QR ở data/zalo-session/login-qr.png — xem qua VNC hoặc scp về máy
+   bash deploy/vnc.sh stop
+   ```
+   Cả hai lệnh đăng nhập tự `backup:sessions` khi thành công.
+7. **Hạ hạn mức đăng** trong `.env` của VM: Facebook đang thấy tài khoản đăng nhập từ IP trung tâm dữ
+   liệu ở Singapore. Bắt đầu `MAX_POSTS_PER_DAY=5` và re-derive chuỗi hạn mức trong CLAUDE.md
+   (trần thu theo nhóm Zalo, stagger) cho khớp.
+8. **Thử không đăng thật:** `npm run test:fbpost -- <groupId> --dry-run`.
+9. **Bật:** `sudo systemctl enable --now sale-room-agent`, rồi `journalctl -u sale-room-agent -f`.
+
+### Chạy thử 3–7 ngày rồi mới tăng hạn mức
+
+- Mỗi ngày: đọc báo cáo Telegram 23:30, `npm run check:stuck`, `free -h` (swap dùng liên tục > 1 GB
+  hoặc log có "Out of memory" → Resize lên B1ms).
+- Một lần `sudo reboot` để chắc agent tự chạy lại (`systemctl status sale-room-agent`).
+- Mỗi tuần: Cost Management → Cost analysis.
+- Tăng dần 5 → 10 → 20 → 40 bài/ngày, mỗi nấc vài ngày, chỉ khi không có checkpoint / cảnh báo tần
+  suất. Bị chặn thì **giảm số bài trước**.
+
+### Quay về laptop nếu VM có vấn đề
+
+`sudo systemctl disable --now sale-room-agent` trên VM **trước**, rồi `npm run autostart:install`
+trên laptop. Phiên Facebook trên laptop có thể đã hết hạn — đăng nhập lại bằng `npm run login:facebook`.
+
+### Cập nhật code trên VM
+
+```bash
+cd /opt/sale-room-agent && git pull && npm ci --no-audit --no-fund && npm run typecheck
+sudo systemctl restart sale-room-agent     # SIGTERM -> shutdown.ts đóng Chrome êm, chờ tối đa 45s
+```
+
+---
+
 ## Sao lưu & khôi phục
 
 ### Cái gì được sao lưu
 
 | Dữ liệu | Cách | Tần suất |
 |---|---|---|
-| Phiên Zalo + hồ sơ Facebook | `npm run backup:sessions` → `data/session-backups/` | Tự động sau mỗi lần đăng nhập + Chủ nhật 3h45 sáng |
-| MongoDB | `mongodump` (Atlas M0 không có sao lưu tự động) | Nên đặt cron riêng, 3-4h sáng |
+| Phiên Zalo + hồ sơ Facebook | `npm run backup:sessions` → `data/session-backups/` | Tự động sau mỗi lần đăng nhập + khi bản mới nhất cũ hơn 7 ngày (agent kiểm tra mỗi giờ) |
+| MongoDB | `npm run backup:db` → `data/db-backups/<mốc giờ>/<collection>.jsonl.gz` (Atlas M0 không tự sao lưu) | Tự động mỗi ngày (agent kiểm tra mỗi giờ), giữ `DB_BACKUP_KEEP` = 7 bản |
 | `.env` | Chép tay vào trình quản lý mật khẩu | Mỗi khi đổi |
 
-> **Bản sao nằm trên chính VPS, nên mất VPS là mất luôn bản sao.** Định kỳ copy
-> `data/session-backups/` về máy cá nhân hoặc cloud. Bản sao đã bỏ cache nên chỉ ~5MB.
+> **Bản sao nằm trên chính máy chủ, nên mất máy là mất luôn bản sao.** Định kỳ kéo về máy cá nhân
+> (khoảng 100–200 MB, chủ yếu là hồ sơ Chrome):
+> `scp -r azureuser@<IP>:/opt/sale-room-agent/data/{session-backups,db-backups} ./azure-backups/`
+
+### Khôi phục MongoDB
+
+Mỗi dòng trong file là một document dạng EJSON canonical — đúng định dạng `mongoimport` đọc được
+(cài [MongoDB Database Tools](https://www.mongodb.com/try/download/database-tools) trên máy khôi phục):
+
+```bash
+gunzip -k data/db-backups/<bản>/listings.jsonl.gz
+mongoimport --uri "$MONGODB_URI" --db sale_room_agent --collection listings \
+    --file data/db-backups/<bản>/listings.jsonl --mode upsert
+```
+
+`--mode upsert` ghi đè theo `_id`, không nhân đôi document đã có. Dừng agent trước khi khôi phục
+`app_state`/`post_jobs` — agent đang chạy sẽ ghi đè lại ngay.
 
 ### Khôi phục phiên
 
 ```bash
 systemctl stop sale-room-agent                       # BẮT BUỘC dừng trước khi khôi phục
-rm -rf data/zalo-session data/fb-browser-profile
+# Bản sao luôn đặt tên thư mục là fb-browser-profile, nhưng phải chép vào ĐÚNG thư mục mà
+# FB_BROWSER_PROFILE_DIR trong .env trỏ tới (hiện là data/fb-browser-profile-2).
+PROFILE=$(grep '^FB_BROWSER_PROFILE_DIR=' .env | cut -d= -f2)
+rm -rf data/zalo-session "$PROFILE"
 cp -r data/session-backups/<bản-cần-dùng>/zalo-session data/
-cp -r data/session-backups/<bản-cần-dùng>/fb-browser-profile data/
+cp -r data/session-backups/<bản-cần-dùng>/fb-browser-profile "$PROFILE"
 systemctl start sale-room-agent
 curl http://127.0.0.1:3100/health                    # xác nhận zalo.connected = true
 ```

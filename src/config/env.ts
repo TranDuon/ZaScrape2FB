@@ -250,6 +250,9 @@ const envSchema = z.object({
     // trọng nhất trên đĩa, hơn cả ảnh.
     SESSION_BACKUP_DIR: z.string().default("./data/session-backups"),
     SESSION_BACKUP_KEEP: z.coerce.number().int().positive().default(5),
+    // Sao lưu MongoDB hằng ngày (Atlas M0 không tự backup) — xem maintenance/dbBackup.ts.
+    DB_BACKUP_DIR: z.string().default("./data/db-backups"),
+    DB_BACKUP_KEEP: z.coerce.number().int().positive().default(7),
 
     LOG_LEVEL: z.enum(["trace", "debug", "info", "warn", "error", "fatal"]).default("info"),
     LOG_PRETTY: z

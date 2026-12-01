@@ -5,6 +5,7 @@ import { appState } from "../db/collections.js";
 import type { NotifyFn } from "../jobs/postingWorker.js";
 import { cleanupListingImages, cleanupOrphanedScreenshots } from "./imageCleanup.js";
 import { closeBrowser, withBrowserLock } from "../facebook/fbBrowser.js";
+import { backupDatabase, latestDbBackupAt } from "./dbBackup.js";
 import { backupSessions, latestBackupAt } from "./sessionBackup.js";
 import { expireStaleListings } from "./listingExpiry.js";
 import { sweepStaleAttempts } from "./stalePostReaper.js";
@@ -26,6 +27,9 @@ const STARTUP_CATCH_UP_DELAY_MS = 2 * 60 * 1000;
 /** Sao lưu lỗi thì chờ ngần này mới thử lại — lịch chạy mỗi giờ, không được báo lỗi mỗi giờ. */
 const BACKUP_RETRY_AFTER_FAILURE_MS = 24 * 60 * 60 * 1000;
 let lastBackupFailureAt = 0;
+/** Sao lưu MongoDB mỗi ngày; 20h thay vì 24h để lịch chạy mỗi giờ không trôi dần sang ngày sau. */
+const DB_BACKUP_INTERVAL_MS = 20 * 60 * 60 * 1000;
+let lastDbBackupFailureAt = 0;
 
 /** Cho tin quá hạn hết hiệu lực. Lỗi ở đây không được phép giết lịch bảo trì. */
 async function runListingExpiry(): Promise<void> {
@@ -122,6 +126,25 @@ async function runSessionBackupIfDue(notify: NotifyFn): Promise<void> {
 }
 
 /**
+ * Sao lưu MongoDB khi bản mới nhất đã cũ hơn DB_BACKUP_INTERVAL_MS (Atlas M0 không tự backup).
+ * Không đụng trình duyệt nên không cần khoá. Lỗi thì báo một lần và chờ 24h, như sao lưu phiên.
+ */
+async function runDbBackupIfDue(notify: NotifyFn): Promise<void> {
+    if (Date.now() - lastDbBackupFailureAt < BACKUP_RETRY_AFTER_FAILURE_MS) return;
+
+    try {
+        const latest = await latestDbBackupAt();
+        if (latest && Date.now() - latest.getTime() < DB_BACKUP_INTERVAL_MS) return;
+        await backupDatabase();
+    } catch (error) {
+        lastDbBackupFailureAt = Date.now();
+        const message = error instanceof Error ? error.message : String(error);
+        log.error({ err: error }, "Sao lưu MongoDB thất bại");
+        await notify(`⚠️ Sao lưu MongoDB thất bại: ${message}\n\nChạy tay: npm run backup:db`);
+    }
+}
+
+/**
  * Việc dọn dẹp định kỳ, theo thứ tự cố ý: cho tin quá hạn hết hiệu lực TRƯỚC khi dọn ảnh, để tin vừa
  * chuyển sang `expired` được chính lượt dọn ngay sau thu hồi đĩa luôn.
  */
@@ -129,6 +152,7 @@ async function runHousekeeping(notify: NotifyFn): Promise<void> {
     await runListingExpiry();
     await runImageCleanup();
     await runSessionBackupIfDue(notify);
+    await runDbBackupIfDue(notify);
 }
 
 /**

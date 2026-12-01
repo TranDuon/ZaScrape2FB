@@ -277,6 +277,7 @@ tay lại, mà đăng nhập Facebook từ IP mới rất dễ dính checkpoint.
 
 ```bash
 npm run backup:sessions   # lưu vào data/session-backups/ (giữ 5 bản gần nhất)
+npm run backup:db         # sao lưu MongoDB vào data/db-backups/ (agent tự làm mỗi ngày, giữ 7 bản)
 ```
 
 Chạy tự động sau **mỗi lần đăng nhập thành công** và **Chủ nhật hàng tuần**. Bản sao đã loại bỏ cache
@@ -285,11 +286,18 @@ của Chrome nên chỉ ~5MB thay vì ~220MB.
 > Bản sao vẫn nằm trên chính VPS — nhớ copy ra ngoài định kỳ, vì mất VPS là mất luôn cả bản sao.
 > Cách khôi phục: xem [RUNBOOK.md](RUNBOOK.md).
 
-## Chạy nền trên VPS
+## Chạy nền trên VPS (Azure / Ubuntu)
+
+Hướng dẫn đầy đủ từ lúc tạo VM, cấu hình rẻ nhất cho Azure for Students:
+[RUNBOOK.md](RUNBOOK.md) mục "Triển khai lên Azure". Tóm tắt:
 
 ```bash
-sudo cp deploy/sale-room-agent.service /etc/systemd/system/   # sửa User/WorkingDirectory trước
-sudo systemctl daemon-reload && sudo systemctl enable --now sale-room-agent
+git clone https://github.com/TranDuon/ZaScrape2FB.git /opt/sale-room-agent   # repo vào /opt
+cd /opt/sale-room-agent && sudo bash deploy/setup-ubuntu.sh                  # Node, Chrome, swap, unit
+bash deploy/vnc.sh start      # màn hình ảo để đăng nhập (xem qua SSH tunnel + VNC viewer)
+DISPLAY=:99 FB_HEADLESS=false npm run login:facebook && npm run login:zalo
+bash deploy/vnc.sh stop
+sudo systemctl enable --now sale-room-agent
 ```
 
 Hoặc dùng pm2 nếu không có quyền root: `pm2 start deploy/ecosystem.config.cjs`
